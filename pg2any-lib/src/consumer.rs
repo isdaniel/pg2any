@@ -1,5 +1,5 @@
 use crate::destinations::DestinationHandler;
-use crate::error::Result;
+use crate::error::{CdcError, Result};
 use crate::lsn_tracker::{LsnTracker, SharedLsnFeedback};
 use crate::monitoring::{MetricsCollector, MetricsCollectorTrait};
 use crate::transaction_manager::{PendingTransactionFile, TransactionManager};
@@ -10,6 +10,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 type CommitQueue = BinaryHeap<std::cmp::Reverse<PendingTransactionFile>>;
+
+/// Why `process_commit_queue` returned.
+enum QueueOutcome {
+    /// The queue is empty, or a retry after a transient failure is scheduled.
+    Continue,
+    /// A shutdown interrupted the apply.
+    Cancelled,
+    /// A failure that retrying cannot fix. The failing transaction's files stay in
+    /// `sql_pending_tx/` and nothing after it was applied: the position never skips it.
+    Fatal(CdcError),
+}
 
 /// Most queued source transactions merged into one destination transaction (group commit).
 ///
@@ -56,7 +67,8 @@ pub struct ConsumerSettings {
 /// producer to finish (still receiving, so the producer can never block on a full channel) and
 /// only then drains, so a transaction the producer committed during shutdown is not left behind.
 ///
-/// After the main loop exits (for any reason), `drain_and_shutdown` is called once
+/// After the main loop exits (for any reason but a permanent failure), `drain_and_shutdown` is
+/// called once
 /// to process all remaining queued transactions and persist the final position. It has no time
 /// limit of its own: the process manager's stop timeout (SIGKILL) is what ends a drain against a
 /// destination that never recovers, and the files left in `sql_pending_tx/` replay on the next start.
@@ -80,6 +92,7 @@ pub(crate) async fn run_consumer_loop(
 
     let mut retry_deadline: Option<tokio::time::Instant> = None;
     let mut retry_count: u32 = 0;
+    let mut fatal: Option<CdcError> = None;
 
     loop {
         let sleep_deadline = retry_deadline.unwrap_or_else(tokio::time::Instant::now);
@@ -134,7 +147,7 @@ pub(crate) async fn run_consumer_loop(
 
         // Process queue when not in backoff and there's work to do
         if retry_deadline.is_none() && !commit_queue.is_empty() {
-            let cancelled = process_commit_queue(
+            match process_commit_queue(
                 &mut commit_queue,
                 &transaction_file_manager,
                 &mut destination_handler,
@@ -146,32 +159,59 @@ pub(crate) async fn run_consumer_loop(
                 &mut retry_deadline,
                 &mut retry_count,
             )
-            .await;
-
-            if cancelled {
-                info!("Consumer: cancellation detected, waiting for the producer before draining");
-                wait_for_producer(
-                    &mut commit_queue,
-                    &mut commit_receiver,
-                    producer_shutdown_rx,
-                )
-                .await;
-                break;
+            .await
+            {
+                QueueOutcome::Continue => {}
+                QueueOutcome::Cancelled => {
+                    info!(
+                        "Consumer: cancellation detected, waiting for the producer before draining"
+                    );
+                    wait_for_producer(
+                        &mut commit_queue,
+                        &mut commit_receiver,
+                        producer_shutdown_rx,
+                    )
+                    .await;
+                    break;
+                }
+                // Like a failed source read: stop the whole replication so the process exits
+                // non-zero; the producer is awaited first, it may be blocked sending to us.
+                QueueOutcome::Fatal(e) => {
+                    error!("Consumer: stopping replication after a permanent failure: {e}");
+                    cancellation_token.cancel();
+                    fatal = Some(e);
+                    wait_for_producer(
+                        &mut commit_queue,
+                        &mut commit_receiver,
+                        producer_shutdown_rx,
+                    )
+                    .await;
+                    break;
+                }
             }
         }
     }
 
-    drain_and_shutdown(
-        &mut commit_queue,
-        &mut commit_receiver,
-        &transaction_file_manager,
-        &mut destination_handler,
-        &lsn_tracker,
-        &metrics_collector,
-        &settings,
-        &shared_lsn_feedback,
-    )
-    .await;
+    // After a permanent failure nothing may be applied past the failed transaction, and applying
+    // it once more could only repeat the failure (or, should it now fail with a retryable error,
+    // never end: the drain has no timeout). Keep the files, flush what was applied and stop.
+    let drained = if fatal.is_some() {
+        // The permanent failure is what gets returned; a persist failure is logged by the callee.
+        let _ = flush_and_persist_on_shutdown(&transaction_file_manager, &lsn_tracker).await;
+        Ok(())
+    } else {
+        drain_and_shutdown(
+            &mut commit_queue,
+            &mut commit_receiver,
+            &transaction_file_manager,
+            &mut destination_handler,
+            &lsn_tracker,
+            &metrics_collector,
+            &settings,
+            &shared_lsn_feedback,
+        )
+        .await
+    };
 
     if let Err(e) = destination_handler.close().await {
         error!("Failed to close consumer destination handler: {}", e);
@@ -179,8 +219,13 @@ pub(crate) async fn run_consumer_loop(
 
     metrics_collector.update_destination_connection_status(&destination_type, false);
 
-    info!("Consumer stopped gracefully");
-    Ok(())
+    match fatal.or(drained.err()) {
+        Some(e) => Err(e),
+        None => {
+            info!("Consumer stopped gracefully");
+            Ok(())
+        }
+    }
 }
 
 /// After a cancellation mid-apply: keep receiving until the producer reports it has stopped,
@@ -220,7 +265,9 @@ async fn wait_for_producer(
 ///
 /// A failing destination is retried with the live path's backoff until everything is applied:
 /// there is no time limit here, the process manager's stop timeout (SIGKILL) ends a drain against
-/// a destination that never recovers. The files of unapplied transactions remain in
+/// a destination that never recovers. A PERMANENT failure (`CdcError::is_permanent`) is the
+/// exception: retrying cannot fix it, so the drain stops at that transaction (nothing after it is
+/// applied) and returns its error. The files of unapplied transactions remain in
 /// `sql_pending_tx/` and are replayed on the next start (in-memory ones are re-sent by PostgreSQL).
 pub async fn drain_and_shutdown(
     commit_queue: &mut BinaryHeap<std::cmp::Reverse<PendingTransactionFile>>,
@@ -231,7 +278,7 @@ pub async fn drain_and_shutdown(
     metrics_collector: &Arc<MetricsCollector>,
     settings: &ConsumerSettings,
     shared_lsn_feedback: &Arc<SharedLsnFeedback>,
-) {
+) -> Result<()> {
     if let Err(e) = transaction_file_manager
         .flush_staged_pending_progress()
         .await
@@ -244,10 +291,10 @@ pub async fn drain_and_shutdown(
     }
 
     if commit_queue.is_empty() {
-        flush_and_persist_on_shutdown(transaction_file_manager, lsn_tracker).await;
+        flush_and_persist_on_shutdown(transaction_file_manager, lsn_tracker).await?;
         info!("Consumer: Shutdown complete, no pending transactions, position persisted");
         shared_lsn_feedback.log_state("Consumer shutdown - final LSN state");
-        return;
+        return Ok(());
     }
 
     info!(
@@ -258,9 +305,10 @@ pub async fn drain_and_shutdown(
     let uncancellable_token = CancellationToken::new();
     let mut retry_deadline: Option<tokio::time::Instant> = None;
     let mut retry_count: u32 = 0;
+    let mut fatal: Option<CdcError> = None;
 
     loop {
-        process_commit_queue(
+        if let QueueOutcome::Fatal(e) = process_commit_queue(
             commit_queue,
             transaction_file_manager,
             destination_handler,
@@ -272,7 +320,11 @@ pub async fn drain_and_shutdown(
             &mut retry_deadline,
             &mut retry_count,
         )
-        .await;
+        .await
+        {
+            fatal = Some(e);
+            break;
+        }
 
         if commit_queue.is_empty() {
             break;
@@ -284,9 +336,22 @@ pub async fn drain_and_shutdown(
         tokio::time::sleep_until(retry_at).await;
     }
 
-    flush_and_persist_on_shutdown(transaction_file_manager, lsn_tracker).await;
+    let persisted = flush_and_persist_on_shutdown(transaction_file_manager, lsn_tracker).await;
     shared_lsn_feedback.log_state("Consumer shutdown - final LSN state");
-    info!("Consumer: Shutdown complete, position persisted");
+    match fatal {
+        Some(e) => {
+            error!(
+                "Consumer: shutdown drain stopped at a permanent failure, {} transaction(s) stay in sql_pending_tx/: {e}",
+                commit_queue.len()
+            );
+            Err(e)
+        }
+        None => {
+            persisted?;
+            info!("Consumer: Shutdown complete, position persisted");
+            Ok(())
+        }
+    }
 }
 
 /// Take the transactions that may be applied together with `work[0]`: queued successors,
@@ -321,7 +386,8 @@ fn extend_group(
 /// On failure, re-inserts the failed transaction and sets a retry deadline
 /// with exponential backoff (2s, 4s, 8s, 16s, capped at 30s).
 ///
-/// Returns `true` if a transaction was cancelled by the shutdown signal.
+/// Returns `Cancelled` if a transaction was cancelled by the shutdown signal, and `Fatal` when one
+/// failed with a permanent error (it is not retried: no backoff is scheduled).
 async fn process_commit_queue(
     commit_queue: &mut CommitQueue,
     transaction_file_manager: &Arc<TransactionManager>,
@@ -333,9 +399,9 @@ async fn process_commit_queue(
     shared_lsn_feedback: &Arc<SharedLsnFeedback>,
     retry_deadline: &mut Option<tokio::time::Instant>,
     retry_count: &mut u32,
-) -> bool {
+) -> QueueOutcome {
     if commit_queue.is_empty() {
-        return false;
+        return QueueOutcome::Continue;
     }
 
     while let Some(std::cmp::Reverse(first)) = commit_queue.pop() {
@@ -368,7 +434,7 @@ async fn process_commit_queue(
                         work.len()
                     );
                     commit_queue.extend(work.into_iter().map(std::cmp::Reverse));
-                    return true;
+                    return QueueOutcome::Cancelled;
                 }
                 // Nothing was committed or changed: apply the same transactions one by one so
                 // an error is attributed to (and retried for) the transaction that causes it.
@@ -411,11 +477,18 @@ async fn process_commit_queue(
                 .await;
 
             let cancelled = e.is_cancelled();
+            let permanent = !cancelled && e.is_permanent();
             if cancelled {
                 info!(
                     "Consumer: transaction {} cancelled by shutdown, will be recovered on restart",
                     next_tx.metadata.transaction_id
                 );
+            } else if permanent {
+                error!(
+                    "Transaction {} from file {:?} failed permanently: {}. Not retrying: its files stay in sql_pending_tx/ and nothing after it is applied.",
+                    next_tx.metadata.transaction_id, next_tx.file_path, e
+                );
+                metrics_collector.record_error("transaction_file_permanent_failure", "consumer");
             } else {
                 error!(
                     "Failed to process transaction {} from file {:?}: {}. Will retry after backoff.",
@@ -427,7 +500,10 @@ async fn process_commit_queue(
             commit_queue.extend(remaining.map(std::cmp::Reverse));
 
             if cancelled {
-                return true;
+                return QueueOutcome::Cancelled;
+            }
+            if permanent {
+                return QueueOutcome::Fatal(e);
             }
 
             *retry_count = retry_count.saturating_add(1);
@@ -439,20 +515,23 @@ async fn process_commit_queue(
                 backoff_secs,
                 commit_queue.len()
             );
-            return false;
+            return QueueOutcome::Continue;
         }
     }
 
     *retry_deadline = None;
     *retry_count = 0;
-    false
+    QueueOutcome::Continue
 }
 
 #[inline]
+/// Flushes the staged checkpoint and persists the position. A failed write is an error only when
+/// it leaves applied transactions without a durable position: their files then stay in
+/// `sql_pending_tx/`, and the process must not look like a clean stop.
 async fn flush_and_persist_on_shutdown(
     transaction_file_manager: &Arc<TransactionManager>,
     lsn_tracker: &Arc<LsnTracker>,
-) {
+) -> Result<()> {
     if let Err(e) = transaction_file_manager
         .flush_staged_pending_progress()
         .await
@@ -462,7 +541,14 @@ async fn flush_and_persist_on_shutdown(
 
     if let Err(e) = lsn_tracker.persist_async().await {
         warn!("Failed to persist LSN on consumer shutdown: {}", e);
+        if lsn_tracker.persisted_lsn() < lsn_tracker.get() {
+            return Err(CdcError::generic(format!(
+                "the position {} of the applied transactions is not durable ({e}); their files stay in sql_pending_tx/",
+                lsn_tracker.get()
+            )));
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -623,6 +709,217 @@ mod tests {
         assert!(applied[3].contains("tx2-row0"));
     }
 
+    /// Applies every batch except one that mentions "tx2-", which it rejects for good.
+    struct RejectsTx2 {
+        applied: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl DestinationHandler for RejectsTx2 {
+        async fn connect(&mut self, _connection_string: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_schema_mappings(&mut self, _mappings: HashMap<String, String>) {}
+
+        async fn execute_sql_batch_with_hook(
+            &mut self,
+            commands: &[String],
+            pre_commit_hook: Option<PreCommitHook>,
+        ) -> Result<()> {
+            if commands.iter().any(|c| c.contains("tx2-")) {
+                return Err(CdcError::Config("rejected by the destination".into()));
+            }
+            if let Some(hook) = pre_commit_hook {
+                hook().await?;
+            }
+            self.applied
+                .lock()
+                .unwrap()
+                .extend(commands.iter().cloned());
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A permanent failure in the live loop stops the whole replication: the main token is
+    /// cancelled (the producer stops), the consumer returns the error after waiting for the
+    /// producer, the failing transaction and everything after it stay on disk, and the position
+    /// stops before it.
+    #[tokio::test]
+    async fn a_permanent_failure_stops_the_live_loop_and_the_replication() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(
+            TransactionManager::new(dir.path(), DestinationType::MySQL, None, 64 * 1024 * 1024)
+                .await
+                .unwrap(),
+        );
+        let first = commit_tx(&manager, 1, 1000, 1).await;
+        let poison = commit_tx(&manager, 2, 2000, 1).await;
+        let third = commit_tx(&manager, 3, 3000, 1).await;
+
+        let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dest: Box<dyn DestinationHandler> = Box::new(RejectsTx2 {
+            applied: applied.clone(),
+        });
+        let lsn_path = dir.path().join("lsn");
+        let lsn_tracker = LsnTracker::new(Some(lsn_path.to_str().unwrap())).await;
+        let token = CancellationToken::new();
+        let (commit_tx_sender, commit_rx) = mpsc::channel(8);
+        let (producer_done_tx, producer_done_rx) = oneshot::channel();
+
+        // The producer stops when the main token is cancelled, which is what the consumer must do.
+        let producer_token = token.clone();
+        tokio::spawn(async move {
+            producer_token.cancelled().await;
+            let _ = producer_done_tx.send(());
+        });
+
+        let consumer = tokio::spawn(run_consumer_loop(
+            manager.clone(),
+            dest,
+            token.clone(),
+            Arc::new(MetricsCollector::new()),
+            "mysql".to_string(),
+            lsn_tracker.clone(),
+            SharedLsnFeedback::new_shared(),
+            ConsumerSettings {
+                batch_size: 1000,
+                group_commit_max_txns: 1,
+            },
+            commit_rx,
+            producer_done_rx,
+        ));
+        for tx in [first, poison, third] {
+            commit_tx_sender.send(tx).await.unwrap();
+        }
+
+        let result = tokio::time::timeout(Duration::from_secs(60), consumer)
+            .await
+            .expect("the consumer must end at the permanent failure")
+            .unwrap();
+
+        let err = result.expect_err("the permanent failure is returned");
+        assert!(err.is_permanent(), "{err}");
+        assert!(token.is_cancelled(), "the replication was not stopped");
+        assert_eq!(lsn_tracker.get(), 1000);
+        assert_eq!(applied.lock().unwrap().len(), 1, "only the first applied");
+        let mut pending: Vec<u32> = manager
+            .list_pending_transactions()
+            .await
+            .unwrap()
+            .iter()
+            .map(|tx| tx.metadata.transaction_id)
+            .collect();
+        pending.sort_unstable();
+        assert_eq!(pending, vec![2, 3]);
+    }
+
+    /// The first attempt at "tx2-" is rejected for good; every later attempt fails with a
+    /// retryable error (the connection dropped meanwhile).
+    struct PermanentThenTransient {
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DestinationHandler for PermanentThenTransient {
+        async fn connect(&mut self, _connection_string: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_schema_mappings(&mut self, _mappings: HashMap<String, String>) {}
+
+        async fn execute_sql_batch_with_hook(
+            &mut self,
+            commands: &[String],
+            pre_commit_hook: Option<PreCommitHook>,
+        ) -> Result<()> {
+            if commands.iter().any(|c| c.contains("tx2-")) {
+                let n = self
+                    .attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(if n == 0 {
+                    CdcError::Config("rejected by the destination".into())
+                } else {
+                    CdcError::generic("connection reset by peer")
+                });
+            }
+            if let Some(hook) = pre_commit_hook {
+                hook().await?;
+            }
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// After a permanent failure the consumer must report that failure and stop; it must not run
+    /// the failed transaction once more in the final drain, where a retryable error would keep it
+    /// retrying forever (the drain has no timeout) instead of ending the process.
+    #[tokio::test]
+    async fn a_permanent_failure_is_not_retried_by_the_final_drain() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(
+            TransactionManager::new(dir.path(), DestinationType::MySQL, None, 64 * 1024 * 1024)
+                .await
+                .unwrap(),
+        );
+        let first = commit_tx(&manager, 1, 1000, 1).await;
+        let poison = commit_tx(&manager, 2, 2000, 1).await;
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dest: Box<dyn DestinationHandler> = Box::new(PermanentThenTransient {
+            attempts: attempts.clone(),
+        });
+        let lsn_path = dir.path().join("lsn");
+        let lsn_tracker = LsnTracker::new(Some(lsn_path.to_str().unwrap())).await;
+        let token = CancellationToken::new();
+        let (commit_tx_sender, commit_rx) = mpsc::channel(8);
+        let (producer_done_tx, producer_done_rx) = oneshot::channel();
+        let producer_token = token.clone();
+        tokio::spawn(async move {
+            producer_token.cancelled().await;
+            let _ = producer_done_tx.send(());
+        });
+
+        let mut consumer = tokio::spawn(run_consumer_loop(
+            manager.clone(),
+            dest,
+            token.clone(),
+            Arc::new(MetricsCollector::new()),
+            "mysql".to_string(),
+            lsn_tracker.clone(),
+            SharedLsnFeedback::new_shared(),
+            ConsumerSettings {
+                batch_size: 1000,
+                group_commit_max_txns: 1,
+            },
+            commit_rx,
+            producer_done_rx,
+        ));
+        for tx in [first, poison] {
+            commit_tx_sender.send(tx).await.unwrap();
+        }
+
+        let ended = tokio::time::timeout(Duration::from_secs(60), &mut consumer).await;
+        let tries = attempts.load(std::sync::atomic::Ordering::SeqCst);
+        if ended.is_err() {
+            consumer.abort();
+        }
+        let result = ended
+            .unwrap_or_else(|_| panic!("the consumer is still retrying after 60 s ({tries} attempts at the failed transaction)"))
+            .unwrap();
+        let err = result.expect_err("the permanent failure is returned");
+        assert!(err.is_permanent(), "{err}");
+        assert_eq!(tries, 1, "the failed transaction was attempted again");
+        assert_eq!(lsn_tracker.get(), 1000);
+    }
+
     /// Runs the pre-commit hook (which stages the resume checkpoint) and then fails the COMMIT.
     struct FailAfterHook;
 
@@ -668,7 +965,7 @@ mod tests {
         let lsn_tracker = LsnTracker::new(Some(lsn_path.to_str().unwrap())).await;
         let (mut retry_deadline, mut retry_count) = (None, 0);
 
-        let cancelled = process_commit_queue(
+        let outcome = process_commit_queue(
             &mut queue,
             &manager,
             &mut destination,
@@ -685,7 +982,7 @@ mod tests {
         )
         .await;
 
-        assert!(!cancelled);
+        assert!(matches!(outcome, QueueOutcome::Continue));
         assert_eq!(queue.len(), 1, "the failed transaction waits for its retry");
         assert!(retry_deadline.is_some());
         manager.flush_staged_pending_progress().await.unwrap();
@@ -768,8 +1065,10 @@ mod tests {
                 .unwrap();
         }
         // Nothing else arrives and nothing closes: the position must still reach the third and
-        // the files must be gone (they are deleted just after the position moves).
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // the files must be gone (they are deleted just after the position moves). A group that
+        // were held back would never finish, so the generous bound only absorbs an fsync stall
+        // of the position file (it is synced on every update).
+        tokio::time::timeout(Duration::from_secs(30), async {
             while lsn_tracker.get() < 3000
                 || !manager
                     .list_pending_transactions()

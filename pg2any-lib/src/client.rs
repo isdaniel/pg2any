@@ -6,7 +6,7 @@ use crate::lsn_tracker::{LsnTracker, SharedLsnFeedback};
 use crate::monitoring::{MetricsCollector, MetricsCollectorTrait};
 use crate::producer;
 use crate::slot::SlotStatus;
-use crate::snapshot::decision::{decide, DecisionInput, SnapshotAction};
+use crate::snapshot::decision::{completed_marker_warnings, decide, DecisionInput, SnapshotAction};
 use crate::snapshot::marker::{MarkerStore, SnapshotMarker};
 use crate::snapshot::{run_snapshot_phase, SnapshotContext};
 use crate::transaction_manager::{
@@ -87,6 +87,37 @@ fn plan_snapshot(
         has_disk_lsn,
     })
     .into_result()
+}
+
+/// Warns when a `Completed` snapshot marker no longer matches the configured destination or the
+/// publication's tables; see `completed_marker_warnings`. Best effort: a publication that cannot
+/// be queried is skipped.
+async fn warn_if_completed_snapshot_drifted(config: &Config, marker: &SnapshotMarker) {
+    let published = match crate::slot::query_publication_tables(
+        &config.source_connection_string,
+        &config.publication_name,
+        config.connection_timeout,
+    )
+    .await
+    {
+        Ok(tables) => Some(tables),
+        Err(e) => {
+            debug!(
+                "could not list the publication's tables to compare them with the snapshot: {e}"
+            );
+            None
+        }
+    };
+    let destination =
+        crate::config::sanitize_connection_string(&config.destination_connection_string);
+    for warning in completed_marker_warnings(
+        marker,
+        &destination,
+        &config.publication_name,
+        published.as_deref(),
+    ) {
+        warn!("{warning}");
+    }
 }
 
 /// Main CDC client for coordinating replication and destination writes.
@@ -238,6 +269,8 @@ impl CdcClient {
         )?;
         if let Some(action) = &snapshot_action {
             info!("Initial snapshot planned: {:?}", action);
+        } else if let Some(completed @ SnapshotMarker::Completed { .. }) = &marker {
+            warn_if_completed_snapshot_drifted(&config, completed).await;
         }
 
         // Seed the de-dup boundary (monotonic raise). shared_lsn_feedback is seeded from lsn_tracker.get() later in start_file_based_workflow.
@@ -854,6 +887,8 @@ mod tests {
             tables: vec![],
             copy_started: false,
             destination: None,
+            failed_attempts: 0,
+            last_error: None,
         };
         let err =
             plan_snapshot(&snapshot_config(false), Some(&marker), Ok(None), false).unwrap_err();

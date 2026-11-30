@@ -35,6 +35,7 @@ impl MockDestination {
         }
     }
 
+    /// Every batch from number `batch_num` on fails (the destination stays broken).
     fn new_failing_at(batch_num: usize) -> Self {
         Self {
             executed_batches: Arc::new(AtomicUsize::new(0)),
@@ -60,7 +61,7 @@ impl DestinationHandler for MockDestination {
         self.batch_counter += 1;
 
         if let Some(fail_at) = self.fail_on_batch {
-            if self.batch_counter == fail_at {
+            if self.batch_counter >= fail_at {
                 return Err(CdcError::generic("Simulated batch failure"));
             }
         }
@@ -402,7 +403,8 @@ async fn test_mid_batch_cancellation_completes_drain() {
         &drain_settings(),
         &shared_feedback,
     )
-    .await;
+    .await
+    .unwrap();
 
     assert_eq!(executed.load(Ordering::SeqCst), 3);
     assert_eq!(lsn_tracker.get(), 30000);
@@ -585,9 +587,10 @@ async fn test_drain_on_error_preserves_file_for_recovery() {
     let shared_feedback = SharedLsnFeedback::new_shared();
 
     // The drain has no time limit: against a destination that keeps failing it retries until the
-    // process manager kills the process, which the timeout stands in for here.
+    // process manager kills the process, which the timeout stands in for here. The first
+    // transaction must be applied (its LSN write syncs to disk) well inside it.
     let drained = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(4),
         pg2any_lib::drain_and_shutdown(
             &mut commit_queue,
             &mut rx_receiver,

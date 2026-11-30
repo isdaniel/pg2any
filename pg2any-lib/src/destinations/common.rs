@@ -55,3 +55,44 @@ pub(crate) async fn execute_sqlx_batch_with_hook(
 
     Ok(())
 }
+
+#[cfg(any(feature = "mysql", feature = "sqlserver"))]
+/// `SELECT <columns> FROM <table> WHERE 1 = 0`: reads no row, but fails when the table or a column
+/// is missing. Identifiers go through the dialect's quoting.
+pub(crate) fn column_probe_sql(
+    dialect: &dyn super::dialect::SqlDialect,
+    schema: &str,
+    table: &str,
+    columns: &[String],
+) -> String {
+    let mut sql = String::from("SELECT ");
+    for (i, column) in columns.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        dialect.quote_identifier(column, &mut sql);
+    }
+    sql.push_str(" FROM ");
+    dialect.qualify_table(schema, table, &mut sql);
+    sql.push_str(" WHERE 1 = 0");
+    sql
+}
+
+#[cfg(all(test, any(feature = "mysql", feature = "sqlserver")))]
+mod column_probe_tests {
+    use super::column_probe_sql;
+    use crate::destinations::dialects::{MySqlDialect, SqlServerDialect};
+
+    #[test]
+    fn the_probe_quotes_every_identifier_per_dialect() {
+        let cols = vec!["id".to_string(), "we`ird".to_string()];
+        assert_eq!(
+            column_probe_sql(&MySqlDialect, "db", "t", &cols),
+            "SELECT `id`, `we``ird` FROM `db`.`t` WHERE 1 = 0"
+        );
+        assert_eq!(
+            column_probe_sql(&SqlServerDialect, "dbo", "t", &["id".to_string()]),
+            "SELECT [id] FROM [dbo].[t] WHERE 1 = 0"
+        );
+    }
+}

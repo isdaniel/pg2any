@@ -2187,6 +2187,7 @@ impl TransactionManager {
                 metrics_collector,
                 total_commands,
                 shared_lsn_feedback,
+                cancellation_token,
             )
             .await?;
 
@@ -2211,6 +2212,7 @@ impl TransactionManager {
             metrics_collector,
             total_commands,
             shared_lsn_feedback,
+            cancellation_token,
         )
         .await?;
 
@@ -2237,6 +2239,17 @@ impl TransactionManager {
             commit_lsn,
             pg_walstream::format_lsn(current_flush_lsn)
         );
+        // The files go only once the LSN that covers them is durable (the in-memory position can be
+        // ahead of the disk after a failed write): until then a crash must still replay them.
+        if lsn_tracker.persisted_lsn() < commit_lsn.0 {
+            if let Err(e) = lsn_tracker.persist_async().await {
+                warn!(
+                    "Keeping the files of applied transaction {}: the LSN is not durable yet ({})",
+                    pending_tx.metadata.transaction_id, e
+                );
+                return true;
+            }
+        }
         if let Err(e) = self.delete_pending_transaction(&pending_tx.file_path).await {
             warn!("Failed to delete duplicate pending file: {}", e);
         }
@@ -2324,9 +2337,18 @@ impl TransactionManager {
         let start_time = Instant::now();
 
         let mut todo: Vec<&PendingTransactionFile> = Vec::with_capacity(group.len());
+        // Another queued copy of a commit_lsn already in the group (a re-send after a reconnect):
+        // applied again in the same batch it would double the rows of a table without a unique key.
+        let mut duplicates: Vec<&PendingTransactionFile> = Vec::new();
         for tx in group {
-            if !self.discard_if_already_applied(tx, lsn_tracker).await {
-                todo.push(tx);
+            if self.discard_if_already_applied(tx, lsn_tracker).await {
+                continue;
+            }
+            match todo.last() {
+                Some(kept) if tx.metadata.commit_lsn <= kept.metadata.commit_lsn => {
+                    duplicates.push(tx)
+                }
+                _ => todo.push(tx),
             }
         }
         let Some(last_tx) = todo.last() else {
@@ -2451,11 +2473,22 @@ impl TransactionManager {
             last_commit_lsn,
             lsn_tracker,
             shared_lsn_feedback,
+            cancellation_token,
         )
-        .await;
+        .await?;
         for tx in &todo {
             self.cleanup_applied_file(tx, lsn_tracker, metrics_collector, 0)
                 .await;
+        }
+        for duplicate in &duplicates {
+            // A re-sent xid shares one pending FILE with the kept copy, which the cleanup above
+            // removed and counted once; a copy with its own files or in-memory payload goes now.
+            let shares_file = Self::memory_key(&duplicate.file_path).is_none()
+                && todo.iter().any(|tx| tx.file_path == duplicate.file_path);
+            if !shares_file {
+                self.discard_if_already_applied(duplicate, lsn_tracker)
+                    .await;
+            }
         }
 
         info!(
@@ -2713,6 +2746,7 @@ impl TransactionManager {
             metrics_collector,
             total_events,
             shared_lsn_feedback,
+            cancellation_token,
         )
         .await?;
 
@@ -2732,12 +2766,19 @@ impl TransactionManager {
         metrics_collector: &Arc<MetricsCollector>,
         total_commands: usize,
         shared_lsn_feedback: &Arc<SharedLsnFeedback>,
+        cancellation_token: &CancellationToken,
     ) -> Result<()> {
         let tx_id = pending_tx.metadata.transaction_id;
 
         if let Some(commit_lsn) = pending_tx.metadata.commit_lsn {
-            self.record_applied_lsn(tx_id, commit_lsn, lsn_tracker, shared_lsn_feedback)
-                .await;
+            self.record_applied_lsn(
+                tx_id,
+                commit_lsn,
+                lsn_tracker,
+                shared_lsn_feedback,
+                cancellation_token,
+            )
+            .await?;
         } else {
             warn!(
                 "Transaction {} has no commit_lsn, cannot send ACK (this should not happen for committed transactions)",
@@ -2751,13 +2792,19 @@ impl TransactionManager {
     }
 
     /// Advance and persist the applied position after the destination committed.
+    ///
+    /// A failing LSN write is retried with the consumer's backoff (the batch is already committed
+    /// and is never applied again for it); the caller deletes the files only on `Ok`. A
+    /// cancellation ends the retries with `Err(Cancelled)`: the files stay and a restart replays
+    /// them.
     async fn record_applied_lsn(
         &self,
         tx_id: u32,
         commit_lsn: Lsn,
         lsn_tracker: &Arc<LsnTracker>,
         shared_lsn_feedback: &Arc<SharedLsnFeedback>,
-    ) {
+        cancellation_token: &CancellationToken,
+    ) -> Result<()> {
         info!(
             "Transaction {} successfully applied to destination, commit_lsn: {}",
             tx_id, commit_lsn
@@ -2771,14 +2818,29 @@ impl TransactionManager {
         shared_lsn_feedback.update_flushed_lsn(commit_lsn.0);
 
         // 3. Persist LSN to disk immediately for crash safety
-        if let Err(e) = lsn_tracker.persist_async().await {
-            warn!("Failed to persist LSN after transaction {}: {}", tx_id, e);
+        let mut failures = 0u32;
+        while let Err(e) = lsn_tracker.persist_async().await {
+            failures = failures.saturating_add(1);
+            let backoff_secs = 2u64.saturating_pow(failures).min(30);
+            error!(
+                "Failed to persist LSN after transaction {}: {}. Retrying in {}s; its files are kept until it is durable.",
+                tx_id, e, backoff_secs
+            );
+            tokio::select! {
+                _ = cancellation_token.cancelled() => {
+                    return Err(CdcError::cancelled(format!(
+                        "shutdown while the LSN of transaction {tx_id} could not be persisted"
+                    )));
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
+            }
         }
 
         info!(
             "Updated apply_lsn and flush_lsn to {} (transaction {} delivered to destination)",
             commit_lsn, tx_id
         );
+        Ok(())
     }
 
     /// Metrics, file removal and pending-count bookkeeping of an applied transaction.

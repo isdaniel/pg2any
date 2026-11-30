@@ -26,9 +26,26 @@ pub(crate) enum SnapshotMarker {
         /// written before the field existed: not checked.
         #[serde(default)]
         destination: Option<String>,
+        /// Copies of this snapshot that ended in an error (not in a shutdown), carried across the
+        /// restarts that recover it. `decide` refuses to recover once it reaches the cap, so a
+        /// deterministic error does not truncate and re-copy the tables on every restart.
+        #[serde(default)]
+        failed_attempts: u32,
+        /// The error of the latest failed copy, for the message that refuses the next start.
+        #[serde(default)]
+        last_error: Option<String>,
     },
     Completed {
         slot_name: String,
+        /// The destination (without its password) the snapshot was copied to. Only used to warn
+        /// at start when another destination is configured, which has no baseline copy. `None`
+        /// for a marker written before the field existed: not checked.
+        #[serde(default)]
+        destination: Option<String>,
+        /// The source (schema, table) pairs the snapshot copied, to warn about tables that joined
+        /// the publication since. Empty for a marker written before the field existed: not checked.
+        #[serde(default)]
+        source_tables: Vec<(String, String)>,
     },
 }
 
@@ -139,12 +156,16 @@ mod tests {
             ],
             copy_started: true,
             destination: None,
+            failed_attempts: 0,
+            last_error: None,
         }
     }
 
     fn completed() -> SnapshotMarker {
         SnapshotMarker::Completed {
             slot_name: "slot_a".into(),
+            destination: Some("sqlite:///d.db".into()),
+            source_tables: vec![("public".into(), "users".into())],
         }
     }
 
@@ -183,6 +204,61 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_marker_without_failure_fields_has_no_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("snapshot_marker.json"),
+            r#"{"version":1,"marker":{"state":"in_progress","slot_name":"s","consistent_point":5,"tables":[]}}"#,
+        )
+        .unwrap();
+        let store = MarkerStore::new(dir.path().to_str().unwrap());
+        assert!(matches!(
+            store.load().await.unwrap(),
+            Some(SnapshotMarker::InProgress {
+                failed_attempts: 0,
+                last_error: None,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn failures_survive_a_store_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MarkerStore::new(dir.path().to_str().unwrap());
+        let marker = SnapshotMarker::InProgress {
+            slot_name: "s".into(),
+            consistent_point: Some(7),
+            tables: vec![],
+            copy_started: true,
+            destination: None,
+            failed_attempts: 2,
+            last_error: Some("boom".into()),
+        };
+        store.store(&marker).await.unwrap();
+        assert_eq!(store.load().await.unwrap(), Some(marker));
+    }
+
+    #[tokio::test]
+    async fn a_completed_marker_without_destination_or_tables_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("snapshot_marker.json"),
+            r#"{"version":1,"marker":{"state":"completed","slot_name":"s"}}"#,
+        )
+        .unwrap();
+        let store = MarkerStore::new(dir.path().to_str().unwrap());
+        assert_eq!(
+            store.load().await.unwrap(),
+            Some(SnapshotMarker::Completed {
+                slot_name: "s".into(),
+                destination: None,
+                source_tables: vec![],
+            })
+        );
     }
 
     #[tokio::test]

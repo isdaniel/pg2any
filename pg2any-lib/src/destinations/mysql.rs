@@ -20,6 +20,8 @@ impl Drop for InfileDataGuard {
 
 pub struct MySQLDestination {
     pool: Option<mysql_async::Pool>,
+    /// What `connect` used, so `begin_snapshot_writes` can open a snapshot-only pool.
+    opts: Option<mysql_async::Opts>,
     infile_data: Arc<Mutex<Option<bytes::Bytes>>>,
     schema_mappings: HashMap<String, String>,
     max_allowed_packet: u64,
@@ -35,6 +37,7 @@ impl MySQLDestination {
     pub fn new() -> Self {
         Self {
             pool: None,
+            opts: None,
             infile_data: Arc::new(Mutex::new(None)),
             schema_mappings: HashMap::new(),
             max_allowed_packet: 67108864,
@@ -79,6 +82,8 @@ impl DestinationHandler for MySQLDestination {
             },
         ));
 
+        let opts: mysql_async::Opts = opts.into();
+        self.opts = Some(opts.clone());
         let pool = mysql_async::Pool::new(opts);
 
         let mut conn = pool
@@ -203,8 +208,23 @@ impl DestinationHandler for MySQLDestination {
         self.load_data_available
     }
 
+    /// The copy order is not the foreign-key order, and `foreign_key_checks` is per session, so
+    /// the snapshot writes through its own pool whose connections all have it off (a SET on a
+    /// pooled connection would not follow the next batch to another one). It is a `setup`
+    /// command, not `init`: the pool resets a connection every time it is returned
+    /// (COM_RESET_CONNECTION restores the server default) and only `setup` runs again after a
+    /// reset. The live handler has its own pool and keeps the checks.
     fn begin_snapshot_writes(&mut self) {
         self.strict_load_data = true;
+        let Some(opts) = &self.opts else { return };
+        let opts = mysql_async::OptsBuilder::from_opts(opts.clone())
+            .setup(vec!["SET SESSION foreign_key_checks = 0"]);
+        let previous = self.pool.replace(mysql_async::Pool::new(opts));
+        if let (Some(previous), Ok(runtime)) = (previous, tokio::runtime::Handle::try_current()) {
+            runtime.spawn(async move {
+                let _ = previous.disconnect().await;
+            });
+        }
     }
 
     fn dialect(&self) -> &'static dyn SqlDialect {
@@ -257,7 +277,52 @@ impl DestinationHandler for MySQLDestination {
         Ok(row.is_none())
     }
 
+    async fn snapshot_check_columns(
+        &mut self,
+        schema: &str,
+        table: &str,
+        columns: &[String],
+    ) -> Result<()> {
+        let sql = super::common::column_probe_sql(self.dialect(), schema, table, columns);
+        let pool = self
+            .pool
+            .as_ref()
+            .ok_or_else(|| CdcError::generic("MySQL pool not initialized"))?;
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| CdcError::generic(format!("Failed to get MySQL connection: {e}")))?;
+        conn.query_drop(sql)
+            .await
+            .map_err(|e| CdcError::generic(format!("MySQL snapshot column probe failed: {e}")))
+    }
+
+    /// MySQL refuses TRUNCATE on a table that a foreign key references while the session checks
+    /// them, and the tables are truncated before the snapshot writers (with the checks off) exist.
+    /// The connection goes back to the pool with the checks on again.
+    async fn snapshot_truncate_table(&mut self, schema: &str, table: &str) -> Result<()> {
+        let Some(sql) = self.dialect().truncate_table_sql(schema, table) else {
+            return Ok(());
+        };
+        let pool = self
+            .pool
+            .as_ref()
+            .ok_or_else(|| CdcError::generic("MySQL pool not initialized"))?;
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| CdcError::generic(format!("Failed to get MySQL connection: {e}")))?;
+        conn.query_drop("SET SESSION foreign_key_checks = 0")
+            .await
+            .map_err(|e| CdcError::generic(format!("MySQL SET foreign_key_checks failed: {e}")))?;
+        let truncated = conn.query_drop(sql).await;
+        let restored = conn.query_drop("SET SESSION foreign_key_checks = 1").await;
+        truncated.map_err(|e| CdcError::generic(format!("MySQL TRUNCATE failed: {e}")))?;
+        restored.map_err(|e| CdcError::generic(format!("MySQL SET foreign_key_checks failed: {e}")))
+    }
+
     async fn close(&mut self) -> Result<()> {
+        self.opts = None;
         if let Some(pool) = self.pool.take() {
             pool.disconnect()
                 .await
@@ -347,30 +412,54 @@ impl MySQLDestination {
                 );
             }
             let _ = tx.rollback().await;
-
-            let sqls = super::bulk_insert::build_chunked_multi_value_inserts(
-                table,
-                columns,
-                rows,
-                Some(self.max_allowed_packet as usize),
-                None,
-            );
             return self
-                .execute_sql_batch_with_hook(&sqls, pre_commit_hook)
+                .fallback_multi_value_insert(table, columns, rows, pre_commit_hook)
                 .await;
         }
 
         let affected = tx.affected_rows();
         let warnings = tx.get_warnings();
         let info = tx.info().into_owned();
-        if let Some(problem) = load_data_mismatch(table, row_count, affected, warnings, &info) {
+        // Notes only (decimal or fractional-second rounding): a plain INSERT stores exactly the
+        // same values, so re-running the batch would only cost two more statements per batch.
+        let notes_only = !self.strict_load_data
+            && warnings > 0
+            && affected == row_count as u64
+            && only_notes(&mut tx, warnings).await;
+        if let Some(problem) =
+            load_data_mismatch(table, row_count, affected, warnings, &info).filter(|_| !notes_only)
+        {
             if self.strict_load_data {
                 let _ = tx.rollback().await;
                 return Err(CdcError::generic(problem));
             }
+            if table_is_transactional(&mut tx, table).await {
+                let _ = tx.rollback().await;
+                // LOAD DATA LOCAL hides what a plain INSERT reports (1062, 1406): re-run the batch
+                // so the live path raises the real error instead of committing a silently
+                // different table.
+                if !self.load_data_skip_warned {
+                    self.load_data_skip_warned = true;
+                    warn!(
+                        "{problem}; re-running the batch as multi-value INSERT, which reports the \
+                         real error (further occurrences on this handler are logged at debug level)"
+                    );
+                } else {
+                    debug!("{problem}");
+                }
+                return self
+                    .fallback_multi_value_insert(table, columns, rows, pre_commit_hook)
+                    .await;
+            }
+            // MyISAM, MEMORY, ARCHIVE...: the rollback cannot undo the load, so a re-run would
+            // insert the rows a second time (or fail on rows the load already stored, on every
+            // retry). Keep what LOAD DATA loaded.
             if !self.load_data_skip_warned {
                 self.load_data_skip_warned = true;
-                warn!("{problem} (further occurrences on this handler are logged at debug level)");
+                warn!(
+                    "{problem}; the table's engine is not transactional, so the batch is committed \
+                     as loaded (further occurrences on this handler are logged at debug level)"
+                );
             } else {
                 debug!("{problem}");
             }
@@ -396,6 +485,61 @@ impl MySQLDestination {
 
         Ok(())
     }
+
+    async fn fallback_multi_value_insert(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<String>],
+        pre_commit_hook: Option<PreCommitHook>,
+    ) -> Result<()> {
+        let sqls = super::bulk_insert::build_chunked_multi_value_inserts(
+            table,
+            columns,
+            rows,
+            Some(self.max_allowed_packet as usize),
+            None,
+        );
+        self.execute_sql_batch_with_hook(&sqls, pre_commit_hook)
+            .await
+    }
+}
+
+/// Whether every warning of the last statement is a Note. `SHOW WARNINGS` lists at most
+/// `max_error_count` (1024) of them: a shorter list than the count could hide a Warning, so it
+/// does not count as notes only.
+async fn only_notes(tx: &mut mysql_async::Transaction<'_>, warnings: u16) -> bool {
+    match tx.query::<(String, u32, String), _>("SHOW WARNINGS").await {
+        Ok(list) => {
+            list.len() >= warnings as usize && list.iter().all(|(level, _, _)| level == "Note")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether a ROLLBACK undoes a write to `table` (InnoDB, NDB). Unknown or unreadable counts as
+/// transactional, the behaviour before engines were told apart.
+async fn table_is_transactional(tx: &mut mysql_async::Transaction<'_>, table: &str) -> bool {
+    let ddl: Option<(String, String)> = tx
+        .query_first(format!("SHOW CREATE TABLE {table}"))
+        .await
+        .ok()
+        .flatten();
+    match ddl.as_ref().and_then(|(_, ddl)| engine_of(ddl)) {
+        Some(engine) => ["InnoDB", "NDBCLUSTER", "NDB"]
+            .iter()
+            .any(|e| engine.eq_ignore_ascii_case(e)),
+        None => true,
+    }
+}
+
+/// The `ENGINE=` of a `SHOW CREATE TABLE` statement (table options come last).
+fn engine_of(ddl: &str) -> Option<&str> {
+    let tail = &ddl[ddl.rfind("ENGINE=")? + "ENGINE=".len()..];
+    let end = tail
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(tail.len());
+    Some(&tail[..end])
 }
 
 /// LOCAL makes LOAD DATA behave like IGNORE: rows that violate a unique or primary key are
@@ -584,6 +728,23 @@ fn tsv_escape_raw(data: &[u8], buf: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_of_reads_the_table_option() {
+        assert_eq!(
+            engine_of("CREATE TABLE `t` (\n  `id` int\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),
+            Some("InnoDB")
+        );
+        assert_eq!(
+            engine_of("CREATE TABLE `t` (`id` int) ENGINE=MyISAM"),
+            Some("MyISAM")
+        );
+        assert_eq!(
+            engine_of("CREATE TABLE `t` (`c` int COMMENT 'ENGINE=x') ENGINE=MEMORY"),
+            Some("MEMORY")
+        );
+        assert_eq!(engine_of("CREATE TABLE `t` (`id` int)"), None);
+    }
 
     #[test]
     fn test_mysql_destination_creation() {

@@ -45,8 +45,13 @@ impl SqlDialect for SqlServerDialect {
                         out.push('0');
                         return;
                     }
-                    out.reserve(s.len() + 2);
-                    out.push('\'');
+                    // N'..' only for non-ASCII: a plain literal is converted to the database code
+                    // page, so non-ASCII text would become `?` in NVARCHAR columns. ASCII text stays
+                    // a plain literal because comparing a VARCHAR key with an N'..' literal converts
+                    // the column under a SQL collation and turns the UPDATE/DELETE index seek into a
+                    // scan.
+                    out.reserve(s.len() + 3);
+                    out.push_str(if s.is_ascii() { "'" } else { "N'" });
                     if s.contains('\'') {
                         for ch in s.chars() {
                             if ch == '\'' {
@@ -152,6 +157,18 @@ mod tests {
         assert_eq!(
             s(|o| SqlServerDialect.render_value(&ColumnValue::text("back\\slash"), o)),
             "'back\\slash'"
+        );
+        assert_eq!(
+            s(|o| SqlServerDialect.render_value(&ColumnValue::text(""), o)),
+            "''"
+        );
+        assert_eq!(
+            s(|o| SqlServerDialect.render_value(&ColumnValue::text("héllo 你好"), o)),
+            "N'héllo 你好'"
+        );
+        assert_eq!(
+            s(|o| SqlServerDialect.render_value(&ColumnValue::text("it's 你好"), o)),
+            "N'it''s 你好'"
         );
         assert_eq!(
             s(|o| SqlServerDialect.render_value(

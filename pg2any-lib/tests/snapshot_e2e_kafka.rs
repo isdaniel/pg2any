@@ -259,22 +259,40 @@ impl Reader {
         }
     }
 
-    /// The topic's high watermark, or `None` while the topic does not exist.
+    /// The topic's high watermark, or `None` while the topic does not exist. A topic whose leader
+    /// is not elected yet (right after its auto-creation) answers `NotLeaderForPartition` or
+    /// `LeaderNotAvailable`: that is retried, not reported as missing (`read` would silently
+    /// return nothing) and not a panic.
     fn high_watermark(&self, topic: &str) -> Option<i64> {
-        match self.consumer.fetch_watermarks(topic, 0, METADATA_TIMEOUT) {
-            Ok((_, high)) => Some(high),
-            Err(e)
-                if matches!(
-                    e.rdkafka_error_code(),
-                    Some(
-                        RDKafkaErrorCode::UnknownTopicOrPartition
-                            | RDKafkaErrorCode::UnknownPartition
-                    )
-                ) =>
-            {
-                None
+        let deadline = Instant::now() + TOPIC_CREATION_TIMEOUT;
+        loop {
+            match self.consumer.fetch_watermarks(topic, 0, METADATA_TIMEOUT) {
+                Ok((_, high)) => return Some(high),
+                Err(e)
+                    if matches!(
+                        e.rdkafka_error_code(),
+                        Some(
+                            RDKafkaErrorCode::UnknownTopicOrPartition
+                                | RDKafkaErrorCode::UnknownPartition
+                        )
+                    ) =>
+                {
+                    return None;
+                }
+                Err(e)
+                    if Instant::now() < deadline
+                        && matches!(
+                            e.rdkafka_error_code(),
+                            Some(
+                                RDKafkaErrorCode::NotLeaderForPartition
+                                    | RDKafkaErrorCode::LeaderNotAvailable
+                            )
+                        ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => panic!("watermarks of {topic}: {e}"),
             }
-            Err(e) => panic!("watermarks of {topic}: {e}"),
         }
     }
 

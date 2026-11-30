@@ -5,6 +5,11 @@ use crate::config::SnapshotTargetPolicy;
 use crate::error::{CdcError, Result};
 use crate::slot::SlotStatus;
 
+/// Failed copies after which a start refuses to recover the snapshot. A copy can run for hours and
+/// recovery truncates the tables first, so a deterministic error would otherwise loop forever
+/// under a restart policy; a few attempts still ride out a dropped connection.
+pub(crate) const MAX_FAILED_ATTEMPTS: u32 = 3;
+
 pub(crate) struct DecisionInput<'a> {
     pub enabled: bool,
     pub policy: SnapshotTargetPolicy,
@@ -91,6 +96,24 @@ pub(crate) fn decide(input: &DecisionInput) -> SnapshotAction {
         }
     }
 
+    if let Some(SnapshotMarker::InProgress {
+        failed_attempts,
+        last_error,
+        ..
+    }) = input.marker
+    {
+        if *failed_attempts >= MAX_FAILED_ATTEMPTS {
+            return Fail(format!(
+                "the initial snapshot failed {failed_attempts} time(s) in a row (the limit is \
+                 {MAX_FAILED_ATTEMPTS}); the last error was: {}. Recovery truncates the tables and \
+                 copies them again, so it is not retried. Fix the cause, then clean the \
+                 destination tables the snapshot marker lists, drop the replication slot '{name}' if \
+                 it exists and remove the snapshot marker file to start the snapshot over",
+                last_error.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+
     match (input.marker, input.slot) {
         (Some(SnapshotMarker::Completed { .. }), Err(())) => Skip,
         (Some(SnapshotMarker::Completed { .. }), Ok(Some(s))) if !s.wal_lost => Skip,
@@ -163,6 +186,55 @@ pub(crate) fn decide(input: &DecisionInput) -> SnapshotAction {
     }
 }
 
+/// What is worth a warning when a `Completed` marker lets the snapshot be skipped: the
+/// destination differs from the one that received the baseline copy (a new destination has no
+/// baseline), or the publication holds tables the snapshot never saw (their existing rows were
+/// never copied). A warning, not a failure: a host alias change must not block a healthy restart.
+/// `published` is `None` when the publication could not be queried.
+pub(crate) fn completed_marker_warnings(
+    marker: &SnapshotMarker,
+    destination: &str,
+    publication: &str,
+    published: Option<&[(String, String)]>,
+) -> Vec<String> {
+    let SnapshotMarker::Completed {
+        slot_name,
+        destination: copied_to,
+        source_tables,
+    } = marker
+    else {
+        return Vec::new();
+    };
+    let reset = format!(
+        "to copy the baseline again, drop the replication slot '{slot_name}', remove the \
+         snapshot marker file and the LSN file, and restart with CDC_INITIAL_SNAPSHOT=true"
+    );
+    let mut warnings = Vec::new();
+    if let Some(copied_to) = copied_to.as_deref().filter(|c| *c != destination) {
+        warnings.push(format!(
+            "the initial snapshot was copied to destination '{copied_to}', but the configured \
+             destination is '{destination}': a destination that did not receive it has no baseline \
+             copy of the existing rows, only the changes streamed from now on; {reset}"
+        ));
+    }
+    if let Some(published) = published.filter(|_| !source_tables.is_empty()) {
+        let new: Vec<String> = published
+            .iter()
+            .filter(|table| !source_tables.contains(table))
+            .map(|(schema, table)| format!("{schema}.{table}"))
+            .collect();
+        if !new.is_empty() {
+            warnings.push(format!(
+                "publication '{publication}' holds tables the initial snapshot did not copy: {}; \
+                 their existing rows are not in the destination, only the changes streamed from now \
+                 on arrive; copy them by hand, or {reset}",
+                new.join(", ")
+            ));
+        }
+    }
+    warnings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +247,8 @@ mod tests {
     fn completed(slot: &str) -> SnapshotMarker {
         SnapshotMarker::Completed {
             slot_name: slot.into(),
+            destination: None,
+            source_tables: vec![],
         }
     }
 
@@ -186,6 +260,8 @@ mod tests {
             tables: vec![("public".into(), "t".into())],
             copy_started: cp.is_some(),
             destination: None,
+            failed_attempts: 0,
+            last_error: None,
         }
     }
 
@@ -197,6 +273,8 @@ mod tests {
             tables: vec![("public".into(), "t".into())],
             copy_started: true,
             destination: Some(destination.into()),
+            failed_attempts: 0,
+            last_error: None,
         }
     }
 
@@ -208,6 +286,8 @@ mod tests {
             tables: vec![],
             copy_started: false,
             destination: None,
+            failed_attempts: 0,
+            last_error: None,
         }
     }
 
@@ -262,6 +342,40 @@ mod tests {
         match action {
             Fail(msg) => msg,
             other => panic!("expected Fail, got {other:?}"),
+        }
+    }
+
+    fn failed(slot: &str, attempts: u32) -> SnapshotMarker {
+        SnapshotMarker::InProgress {
+            slot_name: slot.into(),
+            consistent_point: Some(50),
+            tables: vec![("public".into(), "t".into())],
+            copy_started: true,
+            destination: None,
+            failed_attempts: attempts,
+            last_error: Some("destination rejected row 7".into()),
+        }
+    }
+
+    #[test]
+    fn recovery_is_planned_below_the_failure_cap_and_refused_at_it() {
+        for attempts in 0..MAX_FAILED_ATTEMPTS {
+            assert_eq!(
+                run(true, FailIfNotEmpty, Some(failed(SLOT, attempts)), Ok(None)),
+                Recover { drop_slot: false },
+                "{attempts} failure(s)"
+            );
+        }
+        for slot in [None, Some(slot_status(false, Some(50), false))] {
+            let msg = fail_msg(run(
+                true,
+                Truncate,
+                Some(failed(SLOT, MAX_FAILED_ATTEMPTS)),
+                Ok(slot),
+            ));
+            assert!(msg.contains("destination rejected row 7"), "{msg}");
+            assert!(msg.contains(&MAX_FAILED_ATTEMPTS.to_string()), "{msg}");
+            assert!(msg.contains("snapshot marker file"), "{msg}");
         }
     }
 
@@ -602,5 +716,55 @@ mod tests {
             Fail("x".into()).into_result(),
             Err(CdcError::Config(m)) if m == "x"
         ));
+    }
+
+    fn pair(schema: &str, table: &str) -> (String, String) {
+        (schema.into(), table.into())
+    }
+
+    fn completed_with(destination: Option<&str>, tables: &[(&str, &str)]) -> SnapshotMarker {
+        SnapshotMarker::Completed {
+            slot_name: SLOT.into(),
+            destination: destination.map(Into::into),
+            source_tables: tables.iter().map(|(s, t)| pair(s, t)).collect(),
+        }
+    }
+
+    #[test]
+    fn a_matching_destination_and_tables_warn_about_nothing() {
+        let marker = completed_with(Some(DEST), &[("public", "a"), ("public", "b")]);
+        let published = [pair("public", "b"), pair("public", "a")];
+        assert!(completed_marker_warnings(&marker, DEST, "pub", Some(&published)).is_empty());
+    }
+
+    #[test]
+    fn another_destination_is_a_warning_that_says_how_to_copy_the_baseline() {
+        let marker = completed_with(Some(DEST), &[]);
+        let warnings = completed_marker_warnings(&marker, "sqlite:///other.db", "pub", None);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(DEST), "{warnings:?}");
+        assert!(warnings[0].contains("sqlite:///other.db"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("drop the replication slot"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn tables_that_joined_the_publication_are_named() {
+        let marker = completed_with(None, &[("public", "t1")]);
+        let published = [pair("public", "t1"), pair("sales", "t2")];
+        let warnings = completed_marker_warnings(&marker, DEST, "pub", Some(&published));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("sales.t2"), "{warnings:?}");
+        assert!(!warnings[0].contains("public.t1"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_marker_from_before_the_fields_existed_is_not_checked() {
+        let marker = completed_with(None, &[]);
+        let published = [pair("public", "t1")];
+        assert!(completed_marker_warnings(&marker, DEST, "pub", Some(&published)).is_empty());
+        assert!(completed_marker_warnings(&in_progress(SLOT, None), DEST, "pub", None).is_empty());
     }
 }

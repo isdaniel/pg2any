@@ -462,6 +462,18 @@ fn changes_where_column(u: &ParsedUpdate<'_>, quote_style: QuoteStyle) -> bool {
     })
 }
 
+/// SQLite checks unique keys row by row while it updates, so a CASE rewrite that changes a column
+/// its WHERE reads (a key change) can hit a duplicate on an intermediate state: `SET id=6 WHERE
+/// id=5` followed by `SET id=5 WHERE id=2` fails as one statement but not one after the other.
+/// The schema (which columns are unique) is unknown here, so any such UPDATE is never coalesced.
+fn changes_read_column(u: &ParsedUpdate<'_>, quote_style: QuoteStyle) -> bool {
+    comparable_where(u, quote_style).is_none_or(|pairs| {
+        u.set_pairs
+            .iter()
+            .any(|(col, val)| pairs.iter().any(|(c, read)| c == col && read != val))
+    })
+}
+
 /// The WHERE of `u` as `col = value` pairs (`IS NULL` read as `col = NULL`); `None` if it is more.
 fn comparable_where<'b, 'a>(
     u: &'b ParsedUpdate<'a>,
@@ -1110,8 +1122,13 @@ pub(crate) fn coalesce_commands<'a>(
             ParsedCmd::Update(first_update) => {
                 let table = first_update.table;
                 let mysql = quote_style == QuoteStyle::Backtick;
+                let sqlite = quote_style == QuoteStyle::DoubleQuote;
+                let runs_alone = |u: &ParsedUpdate<'_>| {
+                    (mysql && changes_where_column(u, quote_style))
+                        || (sqlite && changes_read_column(u, quote_style))
+                };
                 let solo = comparable_where(&first_update, quote_style).is_none()
-                    || (mysql && changes_where_column(&first_update, quote_style));
+                    || runs_alone(&first_update);
                 let mut rows = GroupRows::default();
                 if !solo {
                     rows.push(0, &first_update);
@@ -1125,7 +1142,7 @@ pub(crate) fn coalesce_commands<'a>(
                     if let ParsedCmd::Update(nu) = next {
                         if nu.table == table
                             && columns_match(&group[0].set_pairs, &nu.set_pairs)
-                            && !(mysql && changes_where_column(&nu, quote_style))
+                            && !runs_alone(&nu)
                             && !hits_row_of_group(&rows, &group, &nu, quote_style)
                         {
                             // Estimate additional size: new WHEN clauses per column + OR in WHERE.
@@ -2440,6 +2457,33 @@ mod tests {
         assert!(result[0].contains(r#"WHERE __pg2any_t."id" = __pg2any_v."id""#));
     }
 
+    // SQLite checks unique keys row by row: an UPDATE that changes its key never joins a group.
+    #[test]
+    fn test_coalesce_sqlite_key_change_updates_run_alone() {
+        let commands = vec![
+            r#"UPDATE "t" SET "id" = 6, "a" = 'x' WHERE "id" = 5;"#.to_string(),
+            r#"UPDATE "t" SET "id" = 5, "a" = 'y' WHERE "id" = 2;"#.to_string(),
+            r#"UPDATE "t" SET "id" = 7, "a" = 'z' WHERE "id" = 7;"#.to_string(),
+            r#"UPDATE "t" SET "id" = 8, "a" = 'w' WHERE "id" = 8;"#.to_string(),
+        ];
+        let result = coalesce_commands(&commands, u64::MAX, QuoteStyle::DoubleQuote, usize::MAX);
+        assert_eq!(result.len(), 3, "{result:?}");
+        assert_eq!(result[0], commands[0]);
+        assert_eq!(result[1], commands[1]);
+        assert!(result[2].contains("CASE WHEN"), "{}", result[2]);
+    }
+
+    // SQL Server compares unique keys per statement, not per row: its key changes still group.
+    #[test]
+    fn test_coalesce_bracket_key_change_updates_still_group() {
+        let commands = vec![
+            "UPDATE [t] SET [id] = 6, [a] = 'x' WHERE [id] = 5;".to_string(),
+            "UPDATE [t] SET [id] = 5, [a] = 'y' WHERE [id] = 2;".to_string(),
+        ];
+        let result = coalesce_commands(&commands, u64::MAX, QuoteStyle::Bracket, usize::MAX);
+        assert_eq!(result.len(), 1, "{result:?}");
+    }
+
     // ════════════════════════════════════════════════════════════════════
     // SQL Server hex literal (0x prefix instead of X'...')
     // ════════════════════════════════════════════════════════════════════
@@ -2729,8 +2773,10 @@ mod tests {
             coalesce_commands(&rows, u64::MAX, QuoteStyle::Backtick, usize::MAX).len(),
             2
         );
-        // The standard-SQL dialects assign from the old row, so they still share one statement.
-        for style in [QuoteStyle::DoubleQuote, QuoteStyle::Bracket] {
+        // SQL Server assigns from the old row and checks unique keys per statement, so it still
+        // shares one statement (SQLite checks them row by row: see
+        // `test_coalesce_sqlite_key_change_updates_run_alone`).
+        for style in [QuoteStyle::Bracket] {
             let (o, c) = if style == QuoteStyle::Bracket {
                 ('[', ']')
             } else {

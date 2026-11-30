@@ -165,6 +165,19 @@ pub trait DestinationHandler: Send + Sync {
         ))
     }
 
+    /// Snapshot: fails when the destination table `schema.table` (mapped schema) lacks one of
+    /// `columns`, the source column names the snapshot will write, so a mismatch is reported
+    /// before any row is copied instead of when that table's first batch is written. The default
+    /// checks nothing (Kafka has no table; a custom destination opts in).
+    async fn snapshot_check_columns(
+        &mut self,
+        _schema: &str,
+        _table: &str,
+        _columns: &[String],
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Snapshot: clear the destination table `schema.table` (mapped schema).
     /// A dialect without TRUNCATE (e.g. Kafka) makes this a no-op.
     async fn snapshot_truncate_table(&mut self, schema: &str, table: &str) -> Result<()> {

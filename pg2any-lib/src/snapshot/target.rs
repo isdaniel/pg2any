@@ -5,13 +5,15 @@ use crate::destinations::destination_factory::DestinationHandler;
 use crate::error::{CdcError, Result};
 use tracing::info;
 
-/// `tables` are (destination schema, table). Every table is probed first, under
-/// every policy, so a missing or unreadable table fails before anything is
-/// truncated or copied; all problems are reported in one error. Truncation only
+/// `tables` are (destination schema, table); `columns[i]` are the column names the snapshot
+/// writes into `tables[i]` (an empty slice skips the column check). Every table is probed first,
+/// under every policy, so a missing or unreadable table or a missing column fails before anything
+/// is truncated or copied; all problems of a probe are reported in one error. Truncation only
 /// starts once every probe came back clean.
 pub(crate) async fn prepare_targets(
     handler: &mut dyn DestinationHandler,
     tables: &[(String, String)],
+    columns: &[Vec<String>],
     policy: SnapshotTargetPolicy,
 ) -> Result<()> {
     let fail_if_not_empty = policy == SnapshotTargetPolicy::FailIfNotEmpty;
@@ -32,6 +34,18 @@ pub(crate) async fn prepare_targets(
             Err(e) => problems.push(format!(
                 "destination table {schema}.{table} does not exist or is not readable: {e}"
             )),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(CdcError::config(problems.join("; ")));
+    }
+
+    for ((schema, table), columns) in tables.iter().zip(columns) {
+        if let Err(e) = handler.snapshot_check_columns(schema, table, columns).await {
+            problems.push(format!(
+                "destination table {schema}.{table} does not have every column the snapshot writes ({}): {e}",
+                columns.join(", ")
+            ));
         }
     }
     if !problems.is_empty() {
@@ -72,6 +86,7 @@ mod tests {
         non_empty: HashSet<String>,
         probe_fails: HashSet<String>,
         truncate_fails: HashSet<String>,
+        check_fails: HashSet<String>,
     }
 
     #[async_trait]
@@ -98,6 +113,21 @@ mod tests {
                 return Err(CdcError::generic("boom: no such table"));
             }
             Ok(!self.non_empty.contains(&name))
+        }
+
+        async fn snapshot_check_columns(
+            &mut self,
+            schema: &str,
+            table: &str,
+            columns: &[String],
+        ) -> Result<()> {
+            let name = format!("{schema}.{table}");
+            self.calls
+                .push(format!("check {name} ({})", columns.join(",")));
+            if self.check_fails.contains(&name) {
+                return Err(CdcError::generic("no such column: extra"));
+            }
+            Ok(())
         }
 
         async fn snapshot_truncate_table(&mut self, schema: &str, table: &str) -> Result<()> {
@@ -169,7 +199,57 @@ mod tests {
         names: &[(&str, &str)],
         policy: SnapshotTargetPolicy,
     ) -> Result<()> {
-        prepare_targets(h, &tables(names), policy).await
+        prepare_targets(h, &tables(names), &[], policy).await
+    }
+
+    fn column_lists(names: &[(&str, &[&str])]) -> Vec<Vec<String>> {
+        names
+            .iter()
+            .map(|(_, cols)| cols.iter().map(|c| c.to_string()).collect())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_missing_column_fails_after_the_probes_and_before_any_truncate() {
+        let mut h = Recording::default();
+        h.check_fails.insert("b.t2".into());
+        let err = prepare_targets(
+            &mut h,
+            &tables(&[("a", "t1"), ("b", "t2")]),
+            &column_lists(&[("a", &["id"]), ("b", &["id", "extra"])]),
+            SnapshotTargetPolicy::Truncate,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CdcError::Config(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("b.t2") && msg.contains("id, extra"), "{msg}");
+        assert!(msg.contains("no such column: extra"), "{msg}");
+        assert!(!msg.contains("a.t1"), "{msg}");
+        assert_eq!(
+            h.calls,
+            [
+                "probe a.t1",
+                "probe b.t2",
+                "check a.t1 (id)",
+                "check b.t2 (id,extra)"
+            ],
+            "every check runs, and nothing is truncated"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_columns_go_on_to_truncate() {
+        let mut h = Recording::default();
+        prepare_targets(
+            &mut h,
+            &tables(&[("a", "t1")]),
+            &column_lists(&[("a", &["id"])]),
+            SnapshotTargetPolicy::Truncate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.calls, ["probe a.t1", "check a.t1 (id)", "truncate a.t1"]);
     }
 
     #[tokio::test]

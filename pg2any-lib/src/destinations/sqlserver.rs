@@ -201,6 +201,30 @@ impl DestinationHandler for SqlServerDestination {
         Ok(row.is_none())
     }
 
+    async fn snapshot_check_columns(
+        &mut self,
+        schema: &str,
+        table: &str,
+        columns: &[String],
+    ) -> Result<()> {
+        let sql = super::common::column_probe_sql(self.dialect(), schema, table, columns);
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| CdcError::generic("SQL Server client not initialized"))?;
+        let probe_failed = |e: tiberius::error::Error| {
+            CdcError::generic(format!("SQL Server snapshot column probe failed: {e}"))
+        };
+        client
+            .simple_query(sql)
+            .await
+            .map_err(probe_failed)?
+            .into_row()
+            .await
+            .map_err(probe_failed)?;
+        Ok(())
+    }
+
     async fn close(&mut self) -> Result<()> {
         if let Some(client) = self.client.take() {
             let _ = client.close().await;
@@ -406,7 +430,7 @@ impl SqlServerDestination {
 
 fn warn_bulk_fallback(stage: &str, table: &str, error: &dyn std::fmt::Display) {
     warn!(
-        "TDS Bulk Load {stage} failed for {table}: {error}; falling back to multi-value INSERT for this batch (for good, unless the error names a row), where non-ASCII text may be replaced by '?' in NVARCHAR columns"
+        "TDS Bulk Load {stage} failed for {table}: {error}; falling back to multi-value INSERT for this batch (for good, unless the error names a row)"
     );
 }
 
@@ -424,6 +448,8 @@ fn parse_sql_value(value: &str) -> ColumnData<'static> {
     }
 
     if let Some(inner) = trimmed
+        .strip_prefix('N')
+        .unwrap_or(trimmed)
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
     {
@@ -576,6 +602,23 @@ mod tests {
             result,
             ColumnData::String(Some(Cow::Owned("it's escaped".to_string())))
         );
+    }
+
+    #[test]
+    fn test_parse_sql_value_n_prefixed_string() {
+        for (input, want) in [
+            ("N'héllo 你好'", "héllo 你好"),
+            ("N'it''s, (a) [b]'", "it's, (a) [b]"),
+            ("N''", ""),
+            // not a literal prefix: stays the raw text
+            ("Nope", "Nope"),
+        ] {
+            assert_eq!(
+                parse_sql_value(input),
+                ColumnData::String(Some(Cow::Owned(want.to_string()))),
+                "{input}"
+            );
+        }
     }
 
     #[test]

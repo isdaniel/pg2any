@@ -157,7 +157,8 @@ async fn drain(
         settings,
         &feedback,
     )
-    .await;
+    .await
+    .unwrap();
     lsn_tracker
 }
 
@@ -742,7 +743,8 @@ async fn drain_events_to(
         settings,
         &feedback,
     )
-    .await;
+    .await
+    .unwrap();
     let pending = manager.list_pending_transactions().await.unwrap().len();
     (lsn_tracker.get(), pending)
 }
@@ -1149,7 +1151,8 @@ async fn event_memory_calls(group: usize) -> Vec<String> {
         &settings(group, 1000),
         &feedback,
     )
-    .await;
+    .await
+    .unwrap();
     assert_eq!(lsn_tracker.get(), 17_020);
     assert_eq!(manager.memory_in_use(), 0);
     let calls = calls.lock().unwrap().clone();

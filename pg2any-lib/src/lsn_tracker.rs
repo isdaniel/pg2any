@@ -53,12 +53,33 @@ use crate::types::Lsn;
 use chrono::{DateTime, Utc};
 use pg_walstream::format_lsn;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
 // Re-export SharedLsnFeedback from pg_walstream to avoid duplication
 pub use pg_walstream::SharedLsnFeedback;
+
+/// `EINVAL` from a sync means the target cannot be synced at all (a special file, some network
+/// file systems): nothing more can be done there, so it is not a persistence failure.
+fn sync_unless_unsupported(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
+/// The directory holding `path`: `.` for a bare file name such as `lsn.metadata`, whose
+/// `Path::parent` is the empty path (which cannot be opened to sync the rename).
+#[cfg(unix)]
+fn parent_dir(path: &str) -> &Path {
+    match Path::new(path).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
 
 /// Metadata format version for the LSN persistence file
 const METADATA_VERSION: &str = "1.0";
@@ -425,10 +446,21 @@ impl LsnTracker {
         let json_content =
             serde_json::to_string_pretty(&metadata).map_err(std::io::Error::other)?;
 
-        // Write to temp file first for atomic write
+        // Write to temp file first for atomic write. The file is synced before the rename and the
+        // directory after it: the caller deletes transaction files once this returns Ok.
         let temp_path = format!("{}.tmp", self.lsn_file_path);
-        tokio::fs::write(&temp_path, &json_content).await?;
+        let mut temp_file = tokio::fs::File::create(&temp_path).await?;
+        temp_file.write_all(json_content.as_bytes()).await?;
+        sync_unless_unsupported(temp_file.sync_all().await)?;
+        drop(temp_file);
         tokio::fs::rename(&temp_path, &self.lsn_file_path).await?;
+        #[cfg(unix)]
+        sync_unless_unsupported(
+            tokio::fs::File::open(parent_dir(&self.lsn_file_path))
+                .await?
+                .sync_all()
+                .await,
+        )?;
 
         // Update persisted LSN and clear dirty flag
         self.last_persisted_lsn.store(flush_lsn, Ordering::Release);
@@ -459,9 +491,14 @@ impl LsnTracker {
         let temp_path = format!("{}.tmp", self.lsn_file_path);
         debug!("Writing LSN metadata to temp file (sync): {}", temp_path);
 
-        std::fs::write(&temp_path, &json_content)?;
+        let mut temp_file = std::fs::File::create(&temp_path)?;
+        std::io::Write::write_all(&mut temp_file, json_content.as_bytes())?;
+        sync_unless_unsupported(temp_file.sync_all())?;
+        drop(temp_file);
         debug!("Renaming (sync) {} -> {}", temp_path, self.lsn_file_path);
         std::fs::rename(&temp_path, &self.lsn_file_path)?;
+        #[cfg(unix)]
+        sync_unless_unsupported(std::fs::File::open(parent_dir(&self.lsn_file_path))?.sync_all())?;
 
         // Update persisted LSN and clear dirty flag
         self.last_persisted_lsn.store(flush_lsn, Ordering::Release);
@@ -478,6 +515,11 @@ impl LsnTracker {
     /// Get the file path for LSN persistence
     pub fn file_path(&self) -> &str {
         &self.lsn_file_path
+    }
+
+    /// The `flush_lsn` last written to disk (the loaded one right after start-up).
+    pub fn persisted_lsn(&self) -> u64 {
+        self.last_persisted_lsn.load(Ordering::Acquire)
     }
 
     /// Check if there are pending changes to persist
@@ -497,6 +539,17 @@ pub async fn create_lsn_tracker_with_load(
 #[cfg(test)]
 mod lsn_tracker_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_file_name_is_synced_through_the_current_directory() {
+        assert_eq!(parent_dir("lsn.metadata"), Path::new("."));
+        assert_eq!(parent_dir("./lsn.metadata"), Path::new("."));
+        assert_eq!(
+            parent_dir("/var/lib/pg2any/lsn.metadata"),
+            Path::new("/var/lib/pg2any")
+        );
+    }
 
     #[tokio::test]
     async fn test_lsn_tracker_new() {

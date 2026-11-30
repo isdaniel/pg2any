@@ -357,6 +357,30 @@ pub(crate) async fn query_publication_identity_keys(
     .await
 }
 
+/// (schema, table) of every table of `publication`, as the snapshot plan lists them, on a
+/// short-lived connection bounded by `timeout`.
+pub(crate) async fn query_publication_tables(
+    conninfo: &str,
+    publication: &str,
+    timeout: Duration,
+) -> Result<Vec<(String, String)>> {
+    let sql = format!(
+        "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = {} \
+         ORDER BY schemaname, tablename",
+        quote_literal(publication)?
+    );
+    let conninfo = conninfo.to_string();
+    run_blocking("publication table query", timeout, move || {
+        let mut conn = PgReplicationConnection::connect(&conninfo)?;
+        let result = conn.exec(&sql)?;
+        let cell = |row, col| result.get_value(row, col).unwrap_or_default();
+        Ok((0..result.ntuples())
+            .map(|row| (cell(row, 0), cell(row, 1)))
+            .collect())
+    })
+    .await
+}
+
 async fn run_identity_keys_query(
     conninfo: &str,
     sql: String,

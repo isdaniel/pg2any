@@ -184,14 +184,26 @@ impl CdcError {
     }
 
     /// Check if the error is permanent (should not be retried)
+    ///
+    /// Deliberately narrow: an error that is not listed stays retryable, because a wrongly
+    /// permanent error stops the replication while a wrongly retried one only waits.
     pub fn is_permanent(&self) -> bool {
-        matches!(
-            self,
+        match self {
             CdcError::PermanentConnection(_)
-                | CdcError::Authentication(_)
-                | CdcError::Config(_)
-                | CdcError::Unsupported(_)
-        )
+            | CdcError::Authentication(_)
+            | CdcError::Config(_)
+            | CdcError::Unsupported(_) => true,
+            // A message the producer or the broker refuses for its size or content is refused
+            // again on every attempt.
+            #[cfg(feature = "kafka")]
+            CdcError::Kafka(rdkafka::error::KafkaError::MessageProduction(code)) => matches!(
+                code,
+                rdkafka::error::RDKafkaErrorCode::MessageSizeTooLarge
+                    | rdkafka::error::RDKafkaErrorCode::InvalidMessageSize
+                    | rdkafka::error::RDKafkaErrorCode::InvalidRecord
+            ),
+            _ => false,
+        }
     }
 
     /// Check if the error is due to cancellation
@@ -202,3 +214,40 @@ impl CdcError {
 
 /// Result type for CDC operations
 pub type Result<T> = std::result::Result<T, CdcError>;
+
+#[cfg(all(test, feature = "kafka"))]
+mod tests {
+    use super::*;
+    use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+
+    fn produce(code: RDKafkaErrorCode) -> CdcError {
+        CdcError::Kafka(KafkaError::MessageProduction(code))
+    }
+
+    #[test]
+    fn a_kafka_message_that_is_refused_for_its_size_or_content_is_permanent() {
+        for code in [
+            RDKafkaErrorCode::MessageSizeTooLarge,
+            RDKafkaErrorCode::InvalidMessageSize,
+            RDKafkaErrorCode::InvalidRecord,
+        ] {
+            let e = produce(code);
+            assert!(e.is_permanent(), "{e}");
+            assert!(!e.is_transient());
+        }
+    }
+
+    #[test]
+    fn other_kafka_errors_stay_retryable() {
+        for code in [
+            RDKafkaErrorCode::UnknownTopicOrPartition,
+            RDKafkaErrorCode::QueueFull,
+            RDKafkaErrorCode::BrokerTransportFailure,
+            RDKafkaErrorCode::RequestTimedOut,
+        ] {
+            let e = produce(code);
+            assert!(!e.is_permanent(), "{e}");
+        }
+        assert!(!CdcError::Kafka(KafkaError::Canceled).is_permanent());
+    }
+}

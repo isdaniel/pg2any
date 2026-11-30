@@ -69,6 +69,14 @@ fn keyless_tables(
         .collect()
 }
 
+fn table_list(tables: &[(String, String)]) -> String {
+    tables
+        .iter()
+        .map(|(schema, table)| format!("{schema}.{table}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Never more than the destination supports, never fewer than one.
 fn writer_count(configured: usize, destination_max: usize) -> usize {
     configured.min(destination_max).max(1)
@@ -143,12 +151,20 @@ fn tables_to_record(
     }
 }
 
+/// What the marker of earlier attempts remembers about failed copies of this snapshot.
+#[derive(Default)]
+struct Failures {
+    attempts: u32,
+    last_error: Option<String>,
+}
+
 fn in_progress(
     slot_name: &str,
     consistent_point: Option<u64>,
     tables: Vec<(String, String)>,
     copy_started: bool,
     destination: &str,
+    failures: &Failures,
 ) -> SnapshotMarker {
     SnapshotMarker::InProgress {
         slot_name: slot_name.to_string(),
@@ -156,6 +172,39 @@ fn in_progress(
         tables,
         copy_started,
         destination: Some(destination.to_string()),
+        failed_attempts: failures.attempts,
+        last_error: failures.last_error.clone(),
+    }
+}
+
+/// Stores that this run's copy failed, so the next start knows how often it already did. A
+/// shutdown is not a failure: the copy only stopped.
+async fn record_copy_failure(ctx: &SnapshotContext, failures: &Failures, error: &CdcError) {
+    if ctx.cancel.is_cancelled() {
+        return;
+    }
+    let marker = match ctx.marker_store.load().await {
+        Ok(Some(SnapshotMarker::InProgress {
+            slot_name,
+            consistent_point,
+            tables,
+            copy_started,
+            destination,
+            ..
+        })) => SnapshotMarker::InProgress {
+            slot_name,
+            consistent_point,
+            tables,
+            copy_started,
+            destination,
+            failed_attempts: failures.attempts + 1,
+            last_error: Some(error.to_string()),
+        },
+        Ok(_) => return,
+        Err(e) => return warn!("could not record the failed snapshot copy in the marker: {e}"),
+    };
+    if let Err(e) = ctx.marker_store.store(&marker).await {
+        warn!("could not record the failed snapshot copy in the marker: {e}");
     }
 }
 
@@ -210,7 +259,12 @@ async fn clean_tables(
     let mut handler = cancellable(cancel, new_handler(config)).await?;
     let result = cancellable(
         cancel,
-        prepare_targets(handler.as_mut(), tables, SnapshotTargetPolicy::Truncate),
+        prepare_targets(
+            handler.as_mut(),
+            tables,
+            &[],
+            SnapshotTargetPolicy::Truncate,
+        ),
     )
     .await;
     close_quietly(handler).await;
@@ -219,14 +273,25 @@ async fn clean_tables(
 
 /// Undoes what a previous attempt left behind. `decide` only plans `Recover` and `Resync` outside
 /// `append`, and only plans `Resync` under `truncate`.
-async fn clear_previous_attempt(ctx: &SnapshotContext, action: SnapshotAction) -> Result<()> {
+async fn clear_previous_attempt(ctx: &SnapshotContext, action: SnapshotAction) -> Result<Failures> {
     let config = &ctx.config;
     match action {
-        SnapshotAction::Run => Ok(()),
+        SnapshotAction::Run => Ok(Failures::default()),
         SnapshotAction::Recover { drop_slot } => {
-            let tables =
+            let (tables, failures) =
                 match ctx.marker_store.load().await? {
-                    Some(SnapshotMarker::InProgress { tables, .. }) => tables,
+                    Some(SnapshotMarker::InProgress {
+                        tables,
+                        failed_attempts,
+                        last_error,
+                        ..
+                    }) => (
+                        tables,
+                        Failures {
+                            attempts: failed_attempts,
+                            last_error,
+                        },
+                    ),
                     _ => return Err(CdcError::generic(
                         "snapshot recovery requested but there is no in-progress snapshot marker",
                     )),
@@ -236,7 +301,7 @@ async fn clear_previous_attempt(ctx: &SnapshotContext, action: SnapshotAction) -
             }
             clean_tables(config, &ctx.cancel, &tables).await?;
             ctx.marker_store.clear().await?;
-            Ok(())
+            Ok(failures)
         }
         SnapshotAction::Resync { drop_slot } => {
             if drop_slot {
@@ -244,7 +309,7 @@ async fn clear_previous_attempt(ctx: &SnapshotContext, action: SnapshotAction) -
             }
             // The new snapshot's tables are emptied by `prepare_targets` (policy is `truncate`).
             ctx.marker_store.clear().await?;
-            Ok(())
+            Ok(Failures::default())
         }
         other @ (SnapshotAction::Skip | SnapshotAction::Fail(_)) => Err(CdcError::generic(
             format!("the snapshot phase cannot run for action {other:?}"),
@@ -278,10 +343,14 @@ async fn finalize_snapshot(
     ctx: &SnapshotContext,
     slot_name: &str,
     consistent_point: u64,
+    destination: &str,
+    source_tables: &[(String, String)],
 ) -> Result<()> {
     ctx.marker_store
         .store(&SnapshotMarker::Completed {
             slot_name: slot_name.to_string(),
+            destination: Some(destination.to_string()),
+            source_tables: source_tables.to_vec(),
         })
         .await?;
     ctx.lsn_tracker.commit_lsn(consistent_point);
@@ -305,7 +374,8 @@ pub(crate) async fn run_snapshot_phase(
         return Err(cancelled());
     }
 
-    clear_previous_attempt(ctx, action).await?;
+    let resync = matches!(action, SnapshotAction::Resync { .. });
+    let failures = clear_previous_attempt(ctx, action).await?;
 
     let slot_name = config.replication_slot_name.as_str();
     let destination = sanitize_connection_string(&config.destination_connection_string);
@@ -316,6 +386,7 @@ pub(crate) async fn run_snapshot_phase(
             Vec::new(),
             false,
             &destination,
+            &failures,
         ))
         .await?;
     let outcome = cancellable(&ctx.cancel, async { Ok(stream.snapshot().await?) }).await?;
@@ -339,6 +410,7 @@ pub(crate) async fn run_snapshot_phase(
             Vec::new(),
             false,
             &destination,
+            &failures,
         ))
         .await?;
     if let Err(e) = ensure_tracker_not_ahead(ctx.lsn_tracker.get(), consistent_point.0) {
@@ -347,14 +419,17 @@ pub(crate) async fn run_snapshot_phase(
         return Err(e);
     }
 
-    let source_tables: Vec<(String, String)> = snap
+    let (source_tables, source_columns): (Vec<(String, String)>, Vec<Vec<String>>) = snap
         .tables()
         .iter()
         .map(|t| {
             let r = t.relation();
-            (r.namespace.to_string(), r.relation_name.to_string())
+            (
+                (r.namespace.to_string(), r.relation_name.to_string()),
+                r.columns.iter().map(|c| c.name.to_string()).collect(),
+            )
         })
-        .collect();
+        .unzip();
     info!(
         "snapshot of {} table(s) at consistent point {}",
         source_tables.len(),
@@ -374,11 +449,20 @@ pub(crate) async fn run_snapshot_phase(
     };
     let count = writer_count(config.snapshot_writers, first.max_snapshot_writers());
     let target_tables = destination_tables(&source_tables, &config.schema_mappings);
+    if resync {
+        warn!(
+            "re-syncing under CDC_SNAPSHOT_TARGET_POLICY=truncate: these destination tables are \
+             truncated and copied again, so rows in them that did not come from this replication \
+             are lost: {}",
+            table_list(&target_tables)
+        );
+    }
     let prepared = cancellable(
         &ctx.cancel,
         prepare_targets(
             first.as_mut(),
             &target_tables,
+            &source_columns,
             config.snapshot_target_policy,
         ),
     )
@@ -446,6 +530,7 @@ pub(crate) async fn run_snapshot_phase(
             tables_to_record(config.snapshot_target_policy, target_tables),
             true,
             &destination,
+            &failures,
         ))
         .await
     {
@@ -498,20 +583,36 @@ pub(crate) async fn run_snapshot_phase(
 
     let mut events = snap.with_cancellation(ctx.cancel.clone()).events();
     // An error from here on leaves the `InProgress` marker; dropping `events` discards the slot.
-    let stats = run_copy(
-        &mut events,
-        writers,
-        batcher,
-        budget,
-        consistent_point,
-        &ctx.cancel,
-        &progress,
-    )
-    .await?;
-
-    let stream = events.finish().await?;
-
-    finalize_snapshot(ctx, slot_name, consistent_point.0).await?;
+    let finished = async {
+        let stats = run_copy(
+            &mut events,
+            writers,
+            batcher,
+            budget,
+            consistent_point,
+            &ctx.cancel,
+            &progress,
+        )
+        .await?;
+        let stream = events.finish().await?;
+        finalize_snapshot(
+            ctx,
+            slot_name,
+            consistent_point.0,
+            &destination,
+            &source_tables,
+        )
+        .await?;
+        Ok::<_, CdcError>((stats, stream))
+    }
+    .await;
+    let (stats, stream) = match finished {
+        Ok(done) => done,
+        Err(e) => {
+            record_copy_failure(ctx, &failures, &e).await;
+            return Err(e);
+        }
+    };
 
     info!(
         "initial snapshot complete: {} rows, {:.1} MiB, {} batch(es), {} table(s) in {:.1?}; \
@@ -560,6 +661,14 @@ mod tests {
         assert_eq!(
             destination_tables(&tables(&[("sales", "b")]), &HashMap::new()),
             tables(&[("sales", "b")])
+        );
+    }
+
+    #[test]
+    fn the_resync_warning_lists_schema_qualified_tables() {
+        assert_eq!(
+            table_list(&tables(&[("cdc_db", "users"), ("sales", "orders")])),
+            "cdc_db.users, sales.orders"
         );
     }
 
@@ -732,7 +841,9 @@ mod tests {
         std::fs::write(&blocker, b"not a directory").unwrap();
         let ctx = context(dir.path(), &blocker.join("data")).await;
 
-        let err = finalize_snapshot(&ctx, "slot_a", 0x1000).await.unwrap_err();
+        let err = finalize_snapshot(&ctx, "slot_a", 0x1000, "dest", &[])
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, CdcError::Io(_)), "got {err:?}");
         assert_eq!(ctx.lsn_tracker.get(), 0, "tracker must not move first");
@@ -747,12 +858,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path(), dir.path()).await;
 
-        finalize_snapshot(&ctx, "slot_a", 0x1000).await.unwrap();
+        finalize_snapshot(&ctx, "slot_a", 0x1000, "dest", &tables(&[("public", "t")]))
+            .await
+            .unwrap();
 
         assert_eq!(
             ctx.marker_store.load().await.unwrap(),
             Some(SnapshotMarker::Completed {
                 slot_name: "slot_a".into(),
+                destination: Some("dest".into()),
+                source_tables: tables(&[("public", "t")]),
             })
         );
         assert_eq!(ctx.lsn_tracker.get(), 0x1000);
@@ -814,16 +929,72 @@ mod tests {
                 tables: tables(&[("public", "t")]),
                 copy_started: true,
                 destination: None,
+                failed_attempts: 2,
+                last_error: Some("boom".into()),
             })
             .await
             .unwrap();
 
-        clear_previous_attempt(&ctx, SnapshotAction::Recover { drop_slot: false })
+        let failures = clear_previous_attempt(&ctx, SnapshotAction::Recover { drop_slot: false })
             .await
             .unwrap();
 
         assert_eq!(*truncated.lock().unwrap(), ["public.t"]);
         assert_eq!(ctx.marker_store.load().await.unwrap(), None);
+        assert_eq!(
+            failures.attempts, 2,
+            "recovery must carry the failures over"
+        );
+        assert_eq!(failures.last_error.as_deref(), Some("boom"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_is_counted_in_the_marker_but_a_shutdown_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), dir.path()).await;
+        let started = Failures {
+            attempts: 1,
+            last_error: Some("old".into()),
+        };
+        ctx.marker_store
+            .store(&in_progress(
+                "slot_a",
+                Some(0x1000),
+                tables(&[("public", "t")]),
+                true,
+                "dest",
+                &started,
+            ))
+            .await
+            .unwrap();
+
+        ctx.cancel.cancel();
+        record_copy_failure(&ctx, &started, &CdcError::generic("cancelled")).await;
+        assert!(matches!(
+            ctx.marker_store.load().await.unwrap(),
+            Some(SnapshotMarker::InProgress {
+                failed_attempts: 1,
+                ..
+            })
+        ));
+
+        let ctx = context(dir.path(), dir.path()).await;
+        record_copy_failure(&ctx, &started, &CdcError::generic("row 7 rejected")).await;
+        match ctx.marker_store.load().await.unwrap() {
+            Some(SnapshotMarker::InProgress {
+                failed_attempts,
+                last_error,
+                tables,
+                copy_started,
+                ..
+            }) => {
+                assert_eq!(failed_attempts, 2);
+                assert!(last_error.unwrap().contains("row 7 rejected"));
+                assert_eq!(tables, self::tables(&[("public", "t")]));
+                assert!(copy_started);
+            }
+            other => panic!("unexpected marker {other:?}"),
+        }
     }
 
     /// Compile-only: the exact signature of `run_snapshot_phase`, and that its future is `Send`

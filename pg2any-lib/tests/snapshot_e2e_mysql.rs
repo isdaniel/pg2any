@@ -451,10 +451,11 @@ async fn load_dup_rows(
 
 /// `LOAD DATA LOCAL` behaves like IGNORE: a row that violates the primary key is skipped without
 /// an error. A snapshot writer must turn that into a failure and roll the whole batch back; the
-/// live path keeps its behaviour (the batch commits, minus the skipped row).
+/// live path rolls the batch back too and re-runs it as a multi-value INSERT, so the real
+/// duplicate-key error (1062) surfaces instead of a silently committed batch.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires live services; run via make snapshot-test-*"]
-async fn mysql_load_data_duplicate_keys_fail_snapshot_writers_only() {
+async fn mysql_load_data_duplicate_keys_never_commit_silently() {
     let target = MySqlTarget::new();
     target
         .run(&format!("DROP TABLE IF EXISTS `{DUP_TABLE}`"))
@@ -487,18 +488,20 @@ async fn mysql_load_data_duplicate_keys_fail_snapshot_writers_only() {
         Some(vec!["1".to_string(), "old".to_string()])
     );
 
-    load_dup_rows(&target, false, &batch)
+    let live_err = load_dup_rows(&target, false, &batch)
         .await
-        .expect("the live path keeps committing the batch");
+        .expect_err("the live path must report the duplicate key, not skip the row");
+    let live_msg = live_err.to_string();
+    assert!(live_msg.contains("1062"), "{live_msg}");
     assert_eq!(
         target.row(DUP_TABLE, 2).await,
-        Some(vec!["2".to_string(), "new2".to_string()]),
-        "the live path loads the non-colliding row"
+        None,
+        "the failed live batch must be rolled back as a whole"
     );
     assert_eq!(
         target.row(DUP_TABLE, 1).await,
         Some(vec!["1".to_string(), "old".to_string()]),
-        "the colliding row is skipped, the old value stays"
+        "the colliding row keeps its old value"
     );
 
     target
@@ -508,10 +511,11 @@ async fn mysql_load_data_duplicate_keys_fail_snapshot_writers_only() {
 
 /// `LOAD DATA LOCAL` also turns "too long" and "out of range" into warnings and still reports
 /// every row as inserted, so the row count alone does not prove a lossless copy. A snapshot
-/// writer must fail and roll back; the live path keeps committing.
+/// writer must fail and roll back; the live path rolls back and re-runs the batch as a
+/// multi-value INSERT, which reports the real "data too long" error (1406).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires live services; run via make snapshot-test-*"]
-async fn mysql_load_data_warnings_fail_snapshot_writers_only() {
+async fn mysql_load_data_warnings_never_commit_silently() {
     let target = MySqlTarget::new();
     target
         .run(&format!("DROP TABLE IF EXISTS `{DUP_TABLE}`"))
@@ -535,13 +539,15 @@ async fn mysql_load_data_warnings_fail_snapshot_writers_only() {
         "the failed batch must be rolled back"
     );
 
-    load_dup_rows(&target, false, &[(1, "abcdef")])
+    let live_err = load_dup_rows(&target, false, &[(1, "abcdef")])
         .await
-        .expect("the live path keeps committing the batch");
+        .expect_err("the live path must report the too-long value, not store it truncated");
+    let live_msg = live_err.to_string();
+    assert!(live_msg.contains("1406"), "{live_msg}");
     assert_eq!(
         target.row(DUP_TABLE, 1).await,
-        Some(vec!["1".to_string(), "abc".to_string()]),
-        "the live path stores the truncated value"
+        None,
+        "the failed live batch must be rolled back"
     );
 
     target

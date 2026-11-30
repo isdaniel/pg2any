@@ -74,6 +74,23 @@ fn in_flight_window(producer_batch_bytes: usize) -> (usize, usize) {
     )
 }
 
+/// The producer is idempotent (`enable.idempotence`), so a retried batch cannot land behind a later
+/// one of the same partition. librdkafka then refuses `acks` other than `all` and `retries` of 0
+/// with a generic error: name the variables instead.
+fn check_idempotence_settings(acks: &str, retries: &str) -> Result<()> {
+    if !matches!(acks.trim().to_ascii_lowercase().as_str(), "all" | "-1") {
+        return Err(CdcError::config(format!(
+            "CDC_KAFKA_ACKS={acks}: the Kafka producer is idempotent, which requires acks=all"
+        )));
+    }
+    if !retries.trim().parse::<u32>().is_ok_and(|n| n > 0) {
+        return Err(CdcError::config(format!(
+            "CDC_KAFKA_RETRIES={retries}: the Kafka producer is idempotent, which requires retries greater than 0"
+        )));
+    }
+    Ok(())
+}
+
 /// The messages enqueued and not yet awaited, oldest first, with their sizes.
 struct InFlight<T> {
     max_messages: usize,
@@ -940,6 +957,7 @@ impl DestinationHandler for KafkaDestination {
         let message_max_bytes =
             std::env::var("CDC_KAFKA_MESSAGE_MAX_BYTES").unwrap_or_else(|_| "1048576".to_string());
         let retries = std::env::var("CDC_KAFKA_RETRIES").unwrap_or_else(|_| "3".to_string());
+        check_idempotence_settings(&acks, &retries)?;
 
         let message_timeout_ms =
             std::env::var("CDC_KAFKA_MESSAGE_TIMEOUT_MS").unwrap_or_else(|_| "30000".to_string());
@@ -956,6 +974,7 @@ impl DestinationHandler for KafkaDestination {
             .set("batch.size", &batch_size)
             .set("linger.ms", &linger_ms)
             .set("acks", &acks)
+            .set("enable.idempotence", "true")
             .set("message.max.bytes", &message_max_bytes)
             .set("retries", &retries)
             .set("message.timeout.ms", &message_timeout_ms)
@@ -1390,6 +1409,22 @@ mod tests {
 
     /// The window keeps its floor at the producer's default batching and holds eight batches once
     /// `CDC_KAFKA_BATCH_SIZE` is raised, so it never caps what that setting was raised for.
+    #[test]
+    fn idempotent_producer_settings_are_checked_with_the_variable_names() {
+        assert!(check_idempotence_settings("all", "3").is_ok());
+        assert!(check_idempotence_settings(" ALL ", " 5 ").is_ok());
+        assert!(check_idempotence_settings("-1", "2147483647").is_ok());
+        for (acks, retries, var) in [
+            ("1", "3", "CDC_KAFKA_ACKS"),
+            ("0", "3", "CDC_KAFKA_ACKS"),
+            ("all", "0", "CDC_KAFKA_RETRIES"),
+            ("all", "many", "CDC_KAFKA_RETRIES"),
+        ] {
+            let err = check_idempotence_settings(acks, retries).unwrap_err();
+            assert!(err.to_string().contains(var), "{err}");
+        }
+    }
+
     #[test]
     fn in_flight_window_follows_the_producer_batch_size() {
         assert_eq!(in_flight_window(16 * 1024), (512, 2 << 20));

@@ -318,6 +318,21 @@ mod tests {
     }
 
     #[test]
+    fn test_detect_bulk_insert_sqlserver_n_prefixed_text() {
+        let stmts = vec![
+            "INSERT INTO [dbo].[t1] ([id], [name]) VALUES (N'1', N'héllo, 你好 it''s');"
+                .to_string(),
+            "INSERT INTO [dbo].[t1] ([id], [name]) VALUES (N'2', N'');".to_string(),
+            "INSERT INTO [dbo].[t1] ([id], [name]) VALUES (N'3', NULL);".to_string(),
+        ];
+        let parsed = detect_bulk_insert_batch(&stmts).expect("detected");
+        assert_eq!(parsed.columns, vec!["[id]", "[name]"]);
+        assert_eq!(parsed.rows[0], vec!["N'1'", "N'héllo, 你好 it''s'"]);
+        assert_eq!(parsed.rows[1], vec!["N'2'", "N''"]);
+        assert_eq!(parsed.rows[2], vec!["N'3'", "NULL"]);
+    }
+
+    #[test]
     fn test_detect_bulk_insert_backslash_escaped_quotes() {
         let stmts = vec![
             "INSERT INTO `db`.`t1` (`id`, `name`) VALUES (1, 'it\\'s here');".to_string(),

@@ -6,9 +6,59 @@ use chrono::{DateTime, Utc};
 use pg_walstream::LogicalReplicationStream;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
+
+/// How often a producer that waits for room in the consumer channel answers the walsender.
+/// pg_walstream replies to keepalives only inside its read loop, which a full channel stops, so
+/// without this PostgreSQL terminates the walsender after `wal_sender_timeout`. The status update
+/// carries the consumer's APPLIED position (`shared_lsn_feedback`), never an ahead-of-apply one.
+const BLOCKED_FEEDBACK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Hands a committed transaction to the consumer, keeping the replication connection alive while
+/// the channel is full.
+///
+/// Deliberately not raced against the cancellation token: a committed transaction must reach the
+/// consumer, which keeps receiving during shutdown (`wait_for_producer`), so the wait is bounded.
+async fn notify_consumer(
+    commit_notifier: &mpsc::Sender<PendingTransactionFile>,
+    notification: PendingTransactionFile,
+    replication_stream: &Mutex<LogicalReplicationStream>,
+    metrics_collector: &MetricsCollector,
+) {
+    let permit = match commit_notifier.try_reserve() {
+        Ok(permit) => Some(permit),
+        Err(TrySendError::Closed(())) => None,
+        Err(TrySendError::Full(())) => {
+            let mut feedback_failed = false;
+            loop {
+                tokio::select! {
+                    permit = commit_notifier.reserve() => break permit.ok(),
+                    _ = tokio::time::sleep(BLOCKED_FEEDBACK_INTERVAL), if !feedback_failed => {
+                        // A dead connection is not fatal here: the read that follows reconnects
+                        // (`next_event_with_retry`), so warn once instead of every second.
+                        let sent = replication_stream.lock().await.send_feedback().await;
+                        if let Err(e) = sent {
+                            warn!("Failed to answer the walsender while the consumer channel is full: {}", e);
+                            metrics_collector.record_error("blocked_feedback_failed", "producer");
+                            feedback_failed = true;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    match permit {
+        Some(permit) => permit.send(notification),
+        None => warn!(
+            "Failed to send commit notification to consumer: channel closed. Consumer may have stopped."
+        ),
+    }
+}
 
 /// Commit a transaction file and notify the consumer.
 ///
@@ -21,6 +71,7 @@ pub(crate) async fn handle_transaction_commit(
     transaction_type: &str,
     transaction_file_manager: &Arc<TransactionManager>,
     commit_notifier: &mpsc::Sender<PendingTransactionFile>,
+    replication_stream: &Mutex<LogicalReplicationStream>,
     metrics_collector: &Arc<MetricsCollector>,
 ) -> Result<()> {
     match transaction_file_manager
@@ -37,12 +88,13 @@ pub(crate) async fn handle_transaction_commit(
                 file_path: pending_path,
                 metadata,
             };
-            if let Err(e) = commit_notifier.send(notification).await {
-                warn!(
-                    "Failed to send commit notification to consumer: {}. Consumer may have stopped.",
-                    e
-                );
-            }
+            notify_consumer(
+                commit_notifier,
+                notification,
+                replication_stream,
+                metrics_collector,
+            )
+            .await;
             Ok(())
         }
         Err(e) => {
@@ -189,6 +241,7 @@ pub(crate) async fn run_producer(
                                 "normal",
                                 &transaction_file_manager,
                                 &commit_notifier,
+                                &replication_stream,
                                 &metrics_collector,
                             )
                             .await
@@ -264,6 +317,7 @@ pub(crate) async fn run_producer(
                                 "streaming",
                                 &transaction_file_manager,
                                 &commit_notifier,
+                                &replication_stream,
                                 &metrics_collector,
                             )
                             .await

@@ -104,16 +104,19 @@ impl SqlServerTarget {
         self
     }
 
-    /// Creates the test database through `master` when the server does not have it yet.
+    /// Creates the test database through `master` when the server does not have it yet, and lets
+    /// the harness connection read under SNAPSHOT isolation (see `query`).
     async fn ensure_database(&self) {
         let mut config = Config::from_ado_string(&self.url).expect("SQL Server connection string");
         config.database("master");
         let mut master = open(config).await.expect("connect to SQL Server master");
+        let literal = self.database.replace('\'', "''");
+        let ident = self.database.replace(']', "]]");
         master
             .simple_query(format!(
-                "IF DB_ID(N'{}') IS NULL CREATE DATABASE [{}]",
-                self.database.replace('\'', "''"),
-                self.database.replace(']', "]]")
+                "IF DB_ID(N'{literal}') IS NULL CREATE DATABASE [{ident}]; \
+                 IF (SELECT snapshot_isolation_state FROM sys.databases WHERE name = N'{literal}') = 0 \
+                 ALTER DATABASE [{ident}] SET ALLOW_SNAPSHOT_ISOLATION ON"
             ))
             .await
             .unwrap_or_else(|e| panic!("create database {}: {e}", self.database))
@@ -132,12 +135,22 @@ impl SqlServerTarget {
         .await;
     }
 
-    /// Runs `sql` and returns the first result set's rows.
+    /// Runs `sql` and returns the first result set's rows. The connection reads under SNAPSHOT
+    /// isolation: the client under test writes the same tables, and a lock-based scan can wait for
+    /// its UPDATE statements or deadlock with them.
     async fn query(&self, sql: &str) -> Vec<tiberius::Row> {
         let mut guard = self.conn.lock().await;
         if guard.is_none() {
             let config = Config::from_ado_string(&self.url).expect("SQL Server connection string");
-            *guard = Some(open(config).await.expect("connect to SQL Server"));
+            let mut client = open(config).await.expect("connect to SQL Server");
+            client
+                .simple_query("SET TRANSACTION ISOLATION LEVEL SNAPSHOT")
+                .await
+                .expect("SNAPSHOT isolation")
+                .into_results()
+                .await
+                .expect("SNAPSHOT isolation");
+            *guard = Some(client);
         }
         let client = guard.as_mut().expect("connection");
         let result = match client.simple_query(sql).await {
@@ -367,6 +380,52 @@ async fn with_bulk_guard(
         inserted, 0,
         "{what}: rows were inserted by INSERT statements: the snapshot fell back from TDS Bulk Load"
     );
+}
+
+/// The harness reads tables the client under test is applying changes to. Under the default READ
+/// COMMITTED a scan takes page S locks, so it can wait for the client's UPDATE and even deadlock
+/// with it (error 1205, the reader is the cheaper victim). The harness connection reads under
+/// SNAPSHOT instead: a writer's uncommitted row neither blocks it nor takes part in a lock cycle,
+/// and it sees the last committed version.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires live services; run via make snapshot-test-*"]
+async fn sqlserver_harness_reads_are_not_blocked_by_a_writer() {
+    let target = SqlServerTarget::new().await;
+    target
+        .run("DROP TABLE IF EXISTS [dbo].[snap_reader_probe]")
+        .await;
+    target
+        .run("CREATE TABLE [dbo].[snap_reader_probe] (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL)")
+        .await;
+    target
+        .run("INSERT INTO [dbo].[snap_reader_probe] VALUES (1, 0)")
+        .await;
+    let config = Config::from_ado_string(&target.url).expect("SQL Server connection string");
+    let mut writer = open(config).await.expect("connect to SQL Server");
+    writer
+        .simple_query("BEGIN TRAN; UPDATE [dbo].[snap_reader_probe] SET v = 1")
+        .await
+        .expect("the writer locks the row")
+        .into_results()
+        .await
+        .expect("the writer locks the row");
+
+    let read = target.scalar("SELECT v FROM [dbo].[snap_reader_probe]");
+    let seen = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("the read waited for the writer's lock");
+    assert_eq!(seen, 0, "the read sees the last committed version");
+
+    writer
+        .simple_query("ROLLBACK")
+        .await
+        .expect("rollback")
+        .into_results()
+        .await
+        .expect("rollback");
+    target
+        .run("DROP TABLE IF EXISTS [dbo].[snap_reader_probe]")
+        .await;
 }
 
 macro_rules! sqlserver_scenario {

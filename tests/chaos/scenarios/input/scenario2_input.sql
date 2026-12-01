@@ -1,17 +1,20 @@
 -- Scenario 2: UPDATE operations
 -- This scenario tests update replication with chaos
 
--- First, insert some baseline records
+-- First, insert some baseline records. val = 1..50 is far below 10000, so a row has
+-- val >= 10000 only after the UPDATE below: the verification (50 rows with val >= 10000)
+-- fails when the UPDATE was not replicated. With random values a row was already >= 10000 with
+-- probability 99%, so a lost UPDATE went unnoticed in about 60% of the runs.
 DO $$
-DECLARE 
+DECLARE
     i INT;
 BEGIN
     FOR i IN 1..50 LOOP
         INSERT INTO public.t1 (val, col1, col2)
         VALUES (
-            floor(random() * 1000000)::int,
-            md5(random()::text || clock_timestamp()::text)::uuid,
-            md5(random()::text || clock_timestamp()::text)::uuid
+            i,
+            md5('s2-a-' || i)::uuid,
+            md5('s2-b-' || i)::uuid
         );
     END LOOP;
 END $$;

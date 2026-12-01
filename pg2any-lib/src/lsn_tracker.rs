@@ -451,6 +451,8 @@ impl LsnTracker {
         let temp_path = format!("{}.tmp", self.lsn_file_path);
         let mut temp_file = tokio::fs::File::create(&temp_path).await?;
         temp_file.write_all(json_content.as_bytes()).await?;
+        // tokio's `sync_all` stores a failed buffered write instead of returning it.
+        temp_file.flush().await?;
         sync_unless_unsupported(temp_file.sync_all().await)?;
         drop(temp_file);
         tokio::fs::rename(&temp_path, &self.lsn_file_path).await?;
@@ -549,6 +551,21 @@ mod lsn_tracker_tests {
             parent_dir("/var/lib/pg2any/lsn.metadata"),
             Path::new("/var/lib/pg2any")
         );
+    }
+
+    /// A failed write must fail the persist: the caller deletes transaction files on `Ok`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failed_write_of_the_metadata_is_an_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("lsn.metadata");
+        // The temp file is /dev/full: opening works, every write fails with ENOSPC.
+        std::os::unix::fs::symlink("/dev/full", dir.path().join("lsn.metadata.tmp")).unwrap();
+        let tracker = LsnTracker::new(Some(path.to_str().unwrap())).await;
+        tracker.commit_lsn(1234);
+
+        assert!(tracker.persist_async().await.is_err());
+        assert_eq!(tracker.persisted_lsn(), 0);
     }
 
     #[tokio::test]

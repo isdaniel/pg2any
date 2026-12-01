@@ -60,7 +60,8 @@ PGBENCH_SCRIPT="${PGBENCH_SCRIPT:-$PROJECT_ROOT/examples/scripts/pgbench_testing
 # Verification configuration
 MAX_RETRIES=60
 RETRY_INTERVAL=45
-EXPECTED_ROW_COUNT=$((3000 * PGBENCH_CLIENTS * PGBENCH_TRANSACTIONS))
+# EXPECTED_ROW_COUNT is read from the PostgreSQL source after the benchmark (see main): a fixed
+# 3000 * clients * transactions can never match when pgbench loses a transaction under load.
 
 # Connection string
 POSTGRES_CONNSTRING="postgresql://${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}?user=${POSTGRES_USER}&password=${POSTGRES_PASSWORD}"
@@ -311,6 +312,14 @@ main() {
     fi
     
     echo "" | tee -a "$RESULTS_FILE"
+
+    # Query actual row count from PG source (some transactions may have failed under load)
+    EXPECTED_ROW_COUNT=$(PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT COUNT(*) FROM t1;" 2>/dev/null | tr -d '[:space:]')
+    if [ -z "$EXPECTED_ROW_COUNT" ] || [ "$EXPECTED_ROW_COUNT" -eq 0 ] 2>/dev/null; then
+        log_error "Failed to get row count from PostgreSQL source or no rows found"
+        exit 1
+    fi
+    log_info "Actual PostgreSQL source row count: $EXPECTED_ROW_COUNT"
 
     # Stop chaos before verification to allow CDC to stabilize and catch up
     log_section "Stopping Chaos for Verification"

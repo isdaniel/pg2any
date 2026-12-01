@@ -611,10 +611,9 @@ async fn a_failed_group_and_its_one_by_one_retry_do_not_spend_the_startup_grace(
     )
     .await;
 
-    assert!(
-        drained.is_ok(),
-        "the in-flight duplicate stayed an error: the grace was spent by failed attempts"
-    );
+    let drained = drained
+        .expect("the in-flight duplicate stayed an error: the grace was spent by failed attempts");
+    assert!(drained.is_ok(), "the drain failed: {drained:?}");
     assert_eq!(row_count(&s.pool).await, 5, "ids 1-3 once, plus 10 and 11");
     assert_eq!(lsn_tracker.get(), COMMIT_LSN + 2);
 }

@@ -1407,8 +1407,6 @@ mod tests {
         assert_eq!(String::from_utf8(value).unwrap(), want);
     }
 
-    /// The window keeps its floor at the producer's default batching and holds eight batches once
-    /// `CDC_KAFKA_BATCH_SIZE` is raised, so it never caps what that setting was raised for.
     #[test]
     fn idempotent_producer_settings_are_checked_with_the_variable_names() {
         assert!(check_idempotence_settings("all", "3").is_ok());
@@ -1425,6 +1423,8 @@ mod tests {
         }
     }
 
+    /// The window keeps its floor at the producer's default batching and holds eight batches once
+    /// `CDC_KAFKA_BATCH_SIZE` is raised, so it never caps what that setting was raised for.
     #[test]
     fn in_flight_window_follows_the_producer_batch_size() {
         assert_eq!(in_flight_window(16 * 1024), (512, 2 << 20));

@@ -22,6 +22,16 @@ fn url() -> String {
     std::env::var("PG2ANY_TEST_MYSQL_URL").unwrap_or_else(|_| DEFAULT_URL.to_string())
 }
 
+/// The database of the URL: the tables of these tests are created there, so the rendered INSERT
+/// statements must name it too.
+fn db() -> String {
+    Opts::from_url(&url())
+        .unwrap()
+        .db_name()
+        .expect("PG2ANY_TEST_MYSQL_URL must name a database")
+        .to_string()
+}
+
 async fn exec(pool: &Pool, sql: &str) {
     let mut conn = pool.get_conn().await.expect("connection");
     conn.query_drop(sql)
@@ -50,7 +60,7 @@ async fn live_bulk(
     table: &str,
     rows: &[(i32, String)],
 ) -> Result<(), String> {
-    let mappings = HashMap::from([("public".to_string(), "cdc_db".to_string())]);
+    let mappings = HashMap::from([("public".to_string(), db())]);
     let ctx = RenderContext {
         dialect: &MySqlDialect,
         schema_mappings: &mappings,
@@ -170,6 +180,34 @@ async fn a_non_transactional_table_is_not_loaded_twice() {
 
     dest.close().await.ok();
     exec(&admin, "DROP TABLE IF EXISTS live_myisam").await;
+    admin.disconnect().await.ok();
+}
+
+/// The engine is the table option, not text inside a COMMENT: reading `ENGINE=InnoDB` out of this
+/// MyISAM table's comment would roll back (a no-op) and insert the three rows a second time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the MySQL service (docker-compose.snapshot-test.yml, profile mysql)"]
+async fn engine_text_in_a_table_comment_does_not_fool_the_engine_check() {
+    let admin = Pool::new(Opts::from_url(&url()).unwrap());
+    exec(&admin, "DROP TABLE IF EXISTS live_myisam_comment").await;
+    exec(
+        &admin,
+        "CREATE TABLE live_myisam_comment (id INT, v VARCHAR(5)) ENGINE=MyISAM COMMENT='x ENGINE=InnoDB'",
+    )
+    .await;
+    let mut dest = destination().await;
+    let rows = [
+        (1, "ab".to_string()),
+        (2, "toolong_value".to_string()),
+        (3, "cd".to_string()),
+    ];
+    let result = live_bulk(&mut dest, "live_myisam_comment", &rows).await;
+    let stored = column::<i32>(&admin, "SELECT id FROM live_myisam_comment ORDER BY id").await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(stored, vec![1, 2, 3], "each row exactly once");
+
+    dest.close().await.ok();
+    exec(&admin, "DROP TABLE IF EXISTS live_myisam_comment").await;
     admin.disconnect().await.ok();
 }
 

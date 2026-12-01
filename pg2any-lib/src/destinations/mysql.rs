@@ -517,15 +517,18 @@ async fn only_notes(tx: &mut mysql_async::Transaction<'_>, warnings: u16) -> boo
     }
 }
 
-/// Whether a ROLLBACK undoes a write to `table` (InnoDB, NDB). Unknown or unreadable counts as
-/// transactional, the behaviour before engines were told apart.
+/// Whether a ROLLBACK undoes a write to `table` (InnoDB, NDB). Unknown or unreadable (a view, a
+/// user without a table-level privilege, a dead connection) counts as transactional: InnoDB is the
+/// engine nearly every table has, and for it the re-run reports the real error.
 async fn table_is_transactional(tx: &mut mysql_async::Transaction<'_>, table: &str) -> bool {
-    let ddl: Option<(String, String)> = tx
-        .query_first(format!("SHOW CREATE TABLE {table}"))
+    // A view answers with four columns, which a typed tuple would turn into a panic.
+    let ddl: Option<String> = tx
+        .query_first::<mysql_async::Row, _>(format!("SHOW CREATE TABLE {table}"))
         .await
         .ok()
-        .flatten();
-    match ddl.as_ref().and_then(|(_, ddl)| engine_of(ddl)) {
+        .flatten()
+        .and_then(|row| row.get_opt::<String, _>(1)?.ok());
+    match ddl.as_deref().and_then(engine_of) {
         Some(engine) => ["InnoDB", "NDBCLUSTER", "NDB"]
             .iter()
             .any(|e| engine.eq_ignore_ascii_case(e)),
@@ -533,9 +536,27 @@ async fn table_is_transactional(tx: &mut mysql_async::Transaction<'_>, table: &s
     }
 }
 
-/// The `ENGINE=` of a `SHOW CREATE TABLE` statement (table options come last).
+/// The table-level `ENGINE=` of a `SHOW CREATE TABLE` statement: the last one outside quotes, since
+/// table options come last and a column or table COMMENT may contain the text.
 fn engine_of(ddl: &str) -> Option<&str> {
-    let tail = &ddl[ddl.rfind("ENGINE=")? + "ENGINE=".len()..];
+    let bytes = ddl.as_bytes();
+    let (mut quote, mut i, mut found) = (0u8, 0, None);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && quote == b'\'' {
+                i += 1;
+            } else if b == quote {
+                quote = 0;
+            }
+        } else if matches!(b, b'\'' | b'"' | b'`') {
+            quote = b;
+        } else if bytes[i..].starts_with(b"ENGINE=") {
+            found = Some(i + "ENGINE=".len());
+        }
+        i += 1;
+    }
+    let tail = &ddl[found?..];
     let end = tail
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .unwrap_or(tail.len());
@@ -744,6 +765,25 @@ mod tests {
             Some("MEMORY")
         );
         assert_eq!(engine_of("CREATE TABLE `t` (`id` int)"), None);
+        // table options come last, but a COMMENT may hold the text: only an unquoted one counts
+        assert_eq!(
+            engine_of(
+                "CREATE TABLE `t` (`id` int) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COMMENT='x ENGINE=InnoDB'"
+            ),
+            Some("MyISAM")
+        );
+        assert_eq!(
+            engine_of("CREATE TABLE `t` (`id` int) ENGINE=InnoDB COMMENT='it''s ENGINE=MyISAM'"),
+            Some("InnoDB")
+        );
+        assert_eq!(
+            engine_of(r"CREATE TABLE `t` (`id` int) ENGINE=InnoDB COMMENT='a\' ENGINE=MyISAM'"),
+            Some("InnoDB")
+        );
+        assert_eq!(
+            engine_of("CREATE TABLE `ENGINE=x` (`id` int) ENGINE=MEMORY"),
+            Some("MEMORY")
+        );
     }
 
     #[test]

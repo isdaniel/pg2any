@@ -206,8 +206,10 @@ pub(crate) fn completed_marker_warnings(
         return Vec::new();
     };
     let reset = format!(
-        "to copy the baseline again, drop the replication slot '{slot_name}', remove the \
-         snapshot marker file and the LSN file, and restart with CDC_INITIAL_SNAPSHOT=true"
+        "to copy the baseline again, empty the destination tables (or set \
+         CDC_SNAPSHOT_TARGET_POLICY=truncate, which truncates every published table), drop the \
+         replication slot '{slot_name}', remove the snapshot marker file and the LSN file, and \
+         restart with CDC_INITIAL_SNAPSHOT=true"
     );
     let mut warnings = Vec::new();
     if let Some(copied_to) = copied_to.as_deref().filter(|c| *c != destination) {
@@ -747,6 +749,11 @@ mod tests {
         assert!(
             warnings[0].contains("drop the replication slot"),
             "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("empty the destination tables")
+                && warnings[0].contains("CDC_SNAPSHOT_TARGET_POLICY=truncate"),
+            "the default policy refuses non-empty tables, so the steps must say how to clear them: {warnings:?}"
         );
     }
 

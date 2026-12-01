@@ -20,6 +20,16 @@ fn url() -> String {
     std::env::var("PG2ANY_TEST_MYSQL_URL").unwrap_or_else(|_| DEFAULT_URL.to_string())
 }
 
+/// The database of the URL: the tables of these tests are created there, so the rendered INSERT
+/// statements must name it too.
+fn db() -> String {
+    Opts::from_url(&url())
+        .unwrap()
+        .db_name()
+        .expect("PG2ANY_TEST_MYSQL_URL must name a database")
+        .to_string()
+}
+
 async fn exec(pool: &Pool, sql: &str) {
     let mut conn = pool.get_conn().await.expect("connection");
     conn.query_drop(sql)
@@ -28,7 +38,7 @@ async fn exec(pool: &Pool, sql: &str) {
 }
 
 fn child_insert(id: i32) -> String {
-    let mappings = HashMap::from([("public".to_string(), "cdc_db".to_string())]);
+    let mappings = HashMap::from([("public".to_string(), db())]);
     let ctx = RenderContext {
         dialect: &MySqlDialect,
         schema_mappings: &mappings,
@@ -122,10 +132,8 @@ async fn live_handler_still_enforces_foreign_keys() {
         let result = dest
             .execute_sql_batch_with_hook(&[child_insert(i)], None)
             .await;
-        assert!(
-            result.is_err(),
-            "batch {i}: the live path must enforce the FK"
-        );
+        let err = result.expect_err("the live path must enforce the FK");
+        assert!(err.to_string().contains("1452"), "batch {i}: {err}");
     }
     dest.close().await.ok();
 

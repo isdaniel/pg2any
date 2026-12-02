@@ -13,7 +13,7 @@ use crate::transaction_manager::{
     PendingTransactionFile, TransactionManager, MEMORY_FAST_PATH_BUDGET_BYTES,
 };
 use crate::types::Lsn;
-use pg_walstream::{LogicalReplicationStream, ReplicationStreamConfig};
+use pg_walstream::{LogicalReplicationStream, ReplicationStreamConfig, StreamMetrics};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -141,12 +141,23 @@ async fn warn_if_completed_snapshot_drifted(config: &Config, marker: &SnapshotMa
 /// On restart, `process_pending_transaction_files` replays any committed-but-unexecuted
 /// files from `sql_pending_tx/`. Transactions whose `commit_lsn <= flush_lsn` are
 /// skipped (position-tracking deduplication).
+/// The task that exports the source stream's health to the metrics, and the token that ends it.
+struct StreamHealthPoll {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+    /// Cancels `stop` when the client is dropped without `stop()`: the task would outlive it.
+    _guard: tokio_util::sync::DropGuard,
+}
+
 pub struct CdcClient {
     config: Config,
     destination_handler: Option<Box<dyn DestinationHandler>>,
     cancellation_token: CancellationToken,
     producer_handle: Option<tokio::task::JoinHandle<Result<()>>>,
     consumer_handle: Option<tokio::task::JoinHandle<Result<()>>>,
+    /// Runs until `stop()` has drained, ACKed and is about to return, not only until the
+    /// cancellation: the drain can take long and its lag is what a scrape should see.
+    stream_health_poll: Option<StreamHealthPoll>,
     metrics_collector: Arc<MetricsCollector>,
     lsn_tracker: Arc<LsnTracker>,
     transaction_file_manager: Arc<TransactionManager>,
@@ -289,6 +300,7 @@ impl CdcClient {
             cancellation_token: CancellationToken::new(),
             producer_handle: None,
             consumer_handle: None,
+            stream_health_poll: None,
             metrics_collector: Arc::new(MetricsCollector::new()),
             lsn_tracker,
             transaction_file_manager: Arc::new(manager),
@@ -489,10 +501,20 @@ impl CdcClient {
 
         // Only now: nothing answers the walsender's keepalives until the producer polls the
         // stream, so a recovery that outlasts `wal_sender_timeout` would get the connection cut.
-        if let Err(e) = Self::start_stream(&replication_stream, &self.config, start_xlog).await {
-            self.destination_handler = Some(handler);
-            return Err(e);
-        }
+        let replaced = match Self::start_stream(&replication_stream, &self.config, start_xlog).await
+        {
+            Ok(replaced) => replaced,
+            Err(e) => {
+                self.destination_handler = Some(handler);
+                return Err(e);
+            }
+        };
+        let poll = Self::spawn_stream_health_poll(
+            replication_stream.lock().await.metrics(),
+            replaced,
+            self.metrics_collector.clone(),
+        );
+        self.stream_health_poll = Some(poll);
 
         // Spawn producer
         let producer_handle = {
@@ -542,15 +564,16 @@ impl CdcClient {
 
     /// Starts the stream. Its connection sat idle through the recovery, which can be long: when it
     /// died meanwhile, the stream is replaced by a fresh one that keeps the same LSN feedback (the
-    /// consumer holds it), as the producer's reads replace a connection that dropped.
+    /// consumer holds it), as the producer's reads replace a connection that dropped. Returns how
+    /// many connections it replaced (0 or 1): the fresh stream counts its reconnects from zero.
     async fn start_stream(
         stream: &Arc<Mutex<LogicalReplicationStream>>,
         config: &Config,
         start_xlog: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let first = stream.lock().await.start(start_xlog).await;
         let Err(e) = first else {
-            return Ok(());
+            return Ok(0);
         };
         if !e.is_transient() {
             return Err(CdcError::from(e));
@@ -568,7 +591,7 @@ impl CdcClient {
         fresh.shared_lsn_feedback = guard.shared_lsn_feedback.clone();
         *guard = fresh;
         guard.start(start_xlog).await?;
-        Ok(())
+        Ok(1)
     }
 
     /// Replica-identity keys of the publication's tables for a destination that keys its records
@@ -607,6 +630,44 @@ impl CdcClient {
     ) {
         for (table_key, columns) in identity_keys {
             handler.set_snapshot_key_columns(table_key, columns.clone());
+        }
+    }
+
+    /// Exports the source stream's health to the metrics collector. The producer holds the
+    /// stream's lock while it reads, and a reconnect happens inside that read, so this polls the
+    /// cloneable `StreamMetrics` handle instead of locking the stream. `replaced` connections
+    /// were replaced by `start_stream` before the handle existed and count as reconnects too.
+    /// The task ends on `StreamHealthPoll::stop` and exports one last time before it does.
+    fn spawn_stream_health_poll(
+        stream_metrics: StreamMetrics,
+        replaced: u64,
+        metrics: Arc<MetricsCollector>,
+    ) -> StreamHealthPoll {
+        let stop = CancellationToken::new();
+        let token = stop.clone();
+        let guard = stop.clone().drop_guard();
+        let task = tokio::spawn(async move {
+            let report = || {
+                let m = stream_metrics.snapshot();
+                metrics.record_stream_health(
+                    replaced + m.reconnects,
+                    m.feedback_failures,
+                    m.lag_bytes(),
+                );
+            };
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = interval.tick() => report(),
+                }
+            }
+            report();
+        });
+        StreamHealthPoll {
+            stop,
+            task,
+            _guard: guard,
         }
     }
 
@@ -750,6 +811,13 @@ impl CdcClient {
             }
         } else {
             info!("No replication stream to stop (an unfinished initial snapshot consumed it)");
+        }
+
+        // After the drain and the final ACK, so the last export has the lag the drain left and
+        // a failed ACK.
+        if let Some(poll) = self.stream_health_poll.take() {
+            poll.stop.cancel();
+            let _ = poll.task.await;
         }
 
         // `None` once the consumer took it: the consumer closes its handler itself.

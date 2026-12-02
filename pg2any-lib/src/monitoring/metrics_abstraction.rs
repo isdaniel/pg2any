@@ -115,6 +115,13 @@ pub trait MetricsCollectorTrait: Send + Sync {
 
     /// Mark the initial snapshot as running (`true`) or finished/aborted (`false`)
     fn set_snapshot_in_progress(&self, _active: bool) {}
+
+    /// Record the health of the source replication stream: CUMULATIVE reconnects and failed
+    /// feedbacks since the stream was created, and the WAL read but not yet applied.
+    ///
+    /// Implementations advance the counters by the positive difference from the last value seen
+    /// (a lower or equal report is ignored); the lag is a gauge and follows the value.
+    fn record_stream_health(&self, _reconnects: u64, _feedback_failures: u64, _lag_bytes: u64) {}
 }
 
 /// Abstract processing timer trait
@@ -165,6 +172,9 @@ mod real_metrics {
         snapshot_rows_seen: AtomicU64,
         snapshot_bytes_seen: AtomicU64,
         snapshot_tables_seen: AtomicU64,
+        // Same rule for the stream's cumulative totals (shortcut: one stream per process).
+        stream_reconnects_seen: AtomicU64,
+        stream_feedback_failures_seen: AtomicU64,
     }
 
     impl MetricsCollector {
@@ -193,6 +203,8 @@ mod real_metrics {
                 snapshot_rows_seen: AtomicU64::new(0),
                 snapshot_bytes_seen: AtomicU64::new(0),
                 snapshot_tables_seen: AtomicU64::new(0),
+                stream_reconnects_seen: AtomicU64::new(0),
+                stream_feedback_failures_seen: AtomicU64::new(0),
             }
         }
 
@@ -225,8 +237,10 @@ mod real_metrics {
                 .inc();
 
             // Update LSN
-            // In pg-walstream 0.1.0, event.lsn is Lsn (not Option)
-            LAST_PROCESSED_LSN.set(event.lsn.value() as f64);
+            // pgoutput Relation frames carry no WAL position (0/0)
+            if event.lsn.value() != 0 {
+                LAST_PROCESSED_LSN.set(event.lsn.value() as f64);
+            }
 
             // Track events for rate calculation
             self.events_in_window.fetch_add(1, Ordering::Relaxed);
@@ -310,7 +324,10 @@ mod real_metrics {
         }
 
         fn record_received_lsn(&self, lsn: u64) {
-            CURRENT_RECEIVED_LSN.set(lsn as f64);
+            // pgoutput Relation frames carry no WAL position (0/0)
+            if lsn != 0 {
+                CURRENT_RECEIVED_LSN.set(lsn as f64);
+            }
         }
 
         fn get_metrics(&self) -> CdcResult<String> {
@@ -388,6 +405,20 @@ mod real_metrics {
 
         fn set_snapshot_in_progress(&self, active: bool) {
             SNAPSHOT_IN_PROGRESS.set(if active { 1.0 } else { 0.0 });
+        }
+
+        fn record_stream_health(&self, reconnects: u64, feedback_failures: u64, lag_bytes: u64) {
+            // Added even when 0: touching a counter registers it, so it is exposed at 0 and the
+            // first failure is an increase for `increase()`/`rate()`.
+            let prev = self
+                .stream_reconnects_seen
+                .fetch_max(reconnects, Ordering::Relaxed);
+            SOURCE_RECONNECTS_TOTAL.inc_by(reconnects.saturating_sub(prev) as f64);
+            let prev = self
+                .stream_feedback_failures_seen
+                .fetch_max(feedback_failures, Ordering::Relaxed);
+            SOURCE_FEEDBACK_FAILURES_TOTAL.inc_by(feedback_failures.saturating_sub(prev) as f64);
+            SOURCE_LAG_BYTES.set(lag_bytes as f64);
         }
     }
 

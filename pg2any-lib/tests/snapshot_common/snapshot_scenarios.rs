@@ -1911,6 +1911,180 @@ pub async fn s15_small_transaction_backlog_converges_and_the_tail_is_not_held_ba
     println!("S15 total {:?}", begun.elapsed());
 }
 
+const S16_STEP: i64 = 50;
+const S16_STREAMED_ROWS: i64 = 5_000;
+
+/// S16: pgoutput announces a relation again after any invalidation of its relcache entry (`ANALYZE`,
+/// `CREATE INDEX`) and once per streamed top-level transaction, and pg_walstream 0.11 delivers every
+/// announcement as an event without a WAL position. None of them may lose, duplicate or reorder a
+/// row. The replication connection decodes with the minimum `logical_decoding_work_mem` (set through
+/// the connection's `options`, so no server state is left behind), which streams the large
+/// transaction (protocol 2) instead of delivering it at its commit.
+pub async fn s16_relation_reannouncement_mid_stream(target: &dyn Target) {
+    let pg = PgFixture::connect().await;
+    let sc = fresh(&pg, target, "s16").await;
+    TableSet::create_pg(&pg, &sc, &["snap_items"]).await;
+    target.create_tables(&sc, &["snap_items"]).await;
+    pg.create_slot(&sc.slot).await;
+
+    let source = format!(
+        "{}&application_name=pg2any-s16&options=-c%20logical_decoding_work_mem%3D64kB",
+        pg.url()
+    );
+    let cfg = client_config(&pg, &sc, target)
+        .source_connection_string(source)
+        .streaming(true)
+        .initial_snapshot(false)
+        .build()
+        .expect("valid config");
+    let mut client = start(cfg, &sc).await;
+
+    let schema = &sc.schema;
+    let insert = |id: i64| {
+        format!(
+            "INSERT INTO {schema}.snap_items (id, name, payload, note) VALUES ({id}, 'v1-{id}', '\\x00', NULL)"
+        )
+    };
+    for id in 1..=S16_STEP {
+        pg.exec(&insert(id)).await;
+    }
+    pg.exec(&format!("ANALYZE {schema}.snap_items")).await;
+    for id in S16_STEP + 1..=2 * S16_STEP {
+        pg.exec(&insert(id)).await;
+    }
+    pg.exec(&format!("CREATE INDEX ON {schema}.snap_items (name)"))
+        .await;
+    for id in 2 * S16_STEP + 1..=3 * S16_STEP {
+        pg.exec(&insert(id)).await;
+    }
+    let first = 1_000;
+    let last = first + S16_STREAMED_ROWS - 1;
+    pg.exec(&format!(
+        "INSERT INTO {schema}.snap_items (id, name, payload, note) \
+         SELECT i, repeat('x', 100) || i, '\\x00', NULL FROM generate_series({first}, {last}) AS i"
+    ))
+    .await;
+    pg.exec(&format!(
+        "UPDATE {schema}.snap_items SET name = 'v2-' || id WHERE id % 10 = 0"
+    ))
+    .await;
+    pg.exec(&format!("DELETE FROM {schema}.snap_items WHERE id % 7 = 0"))
+        .await;
+
+    client
+        .wait_converged(&pg, target, &["snap_items"], CONVERGENCE_TIMEOUT)
+        .await;
+    // The delete is the last transaction and changes the digest, so everything before it (the
+    // update included) is applied once the digest matches.
+    let ids: Vec<i64> = (1..=3 * S16_STEP).chain(first..=last).collect();
+    rows_equal(
+        &pg,
+        &sc,
+        target,
+        "snap_items",
+        &ids,
+        "after the relation re-announcements",
+    )
+    .await;
+
+    // PostgreSQL publishes cumulative statistics asynchronously: the destination can converge
+    // before `stream_txns` shows the streamed transaction.
+    let (pg_ref, slot) = (&pg, sc.slot.clone());
+    client
+        .wait_until(
+            "the slot statistics to count the streamed transaction",
+            Duration::from_secs(30),
+            || {
+                let slot = slot.clone();
+                async move {
+                    let streamed = pg_ref
+                        .query_i64(&format!(
+                            "SELECT coalesce(max(stream_txns), 0) FROM pg_stat_replication_slots \
+                             WHERE slot_name = '{slot}'"
+                        ))
+                        .await;
+                    (streamed == 0).then(|| {
+                        "stream_txns is 0: the large transaction was not streamed (yet)".to_string()
+                    })
+                }
+            },
+        )
+        .await;
+    let named = pg
+        .query_i64("SELECT count(*) FROM pg_stat_replication WHERE application_name = 'pg2any-s16'")
+        .await;
+    assert!(
+        named >= 1,
+        "the walsender does not carry the application_name of the connection string"
+    );
+    client.stop().await.expect("clean shutdown");
+}
+
+/// S17: a reconnect of the source stream (the walsender is terminated server-side) reaches the
+/// Prometheus counter `pg2any_source_reconnects_total`, and the data keeps flowing. Needs the
+/// `metrics` feature; the counter is process-global and only grows, so the test reads a delta.
+#[cfg(feature = "metrics")]
+pub async fn s17_a_source_reconnect_reaches_the_prometheus_counter(target: &dyn Target) {
+    use pg2any_lib::monitoring::metrics::SOURCE_RECONNECTS_TOTAL;
+
+    let pg = PgFixture::connect().await;
+    let sc = fresh(&pg, target, "s17").await;
+    TableSet::create_pg(&pg, &sc, &["snap_items"]).await;
+    target.create_tables(&sc, &["snap_items"]).await;
+    pg.create_slot(&sc.slot).await;
+
+    let cfg = client_config(&pg, &sc, target)
+        .initial_snapshot(false)
+        .build()
+        .expect("valid config");
+    let mut client = start(cfg, &sc).await;
+    let insert = |id: i64| {
+        format!(
+            "INSERT INTO {}.snap_items (id, name, payload, note) VALUES ({id}, 'live-{id}', '\\x00', NULL)",
+            sc.schema
+        )
+    };
+    pg.exec(&insert(1)).await;
+    client
+        .wait_for_row(
+            target,
+            "snap_items",
+            1,
+            |row| row[1] == "live-1",
+            Duration::from_secs(30),
+        )
+        .await;
+
+    let before = SOURCE_RECONNECTS_TOTAL.get();
+    pg.exec(&format!(
+        "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '{}'",
+        sc.slot
+    ))
+    .await;
+    pg.exec(&insert(2)).await;
+    client
+        .wait_for_row(
+            target,
+            "snap_items",
+            2,
+            |row| row[1] == "live-2",
+            Duration::from_secs(60),
+        )
+        .await;
+    // The poller reports every 5 s.
+    client
+        .wait_until(
+            "the reconnect reaches the counter",
+            Duration::from_secs(30),
+            || async move {
+                let now = SOURCE_RECONNECTS_TOTAL.get();
+                (now <= before).then(|| format!("pg2any_source_reconnects_total is still {now}"))
+            },
+        )
+        .await;
+    client.stop().await.expect("clean shutdown");
+}
+
 /// The client process of S13 (the parent kills it). Runs the live client from the configuration
 /// the parent passes in `PG2ANY_CRASH_CHILD`; a no-op in any other run.
 #[tokio::test(flavor = "multi_thread")]

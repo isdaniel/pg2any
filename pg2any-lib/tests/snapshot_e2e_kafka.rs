@@ -1118,6 +1118,7 @@ async fn kafka_snapshot_keys_follow_the_replica_identity() {
     ] {
         pg.exec(&ddl).await;
     }
+    pg.publish_schema_tables(&sc).await;
     target.create_tables(&sc, &TABLES).await;
 
     let cfg = client_config(&pg, &sc, &target)

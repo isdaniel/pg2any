@@ -157,6 +157,24 @@ lazy_static! {
         "pg2any_snapshot_in_progress",
         "Whether the initial snapshot is currently running"
     ).expect("metric can be created");
+
+    /// Reconnects of the replication stream to PostgreSQL, including the connection replaced during startup recovery
+    pub static ref SOURCE_RECONNECTS_TOTAL: Counter = register_counter!(
+        "pg2any_source_reconnects_total",
+        "Number of times the replication stream reconnected to PostgreSQL"
+    ).expect("metric can be created");
+
+    /// Standby status updates PostgreSQL did not receive
+    pub static ref SOURCE_FEEDBACK_FAILURES_TOTAL: Counter = register_counter!(
+        "pg2any_source_feedback_failures_total",
+        "Number of standby status updates to PostgreSQL that failed to send"
+    ).expect("metric can be created");
+
+    /// WAL read from PostgreSQL but not yet applied to the destination
+    pub static ref SOURCE_LAG_BYTES: Gauge = register_gauge!(
+        "pg2any_source_lag_bytes",
+        "WAL bytes read from PostgreSQL and not yet applied to the destination (work in flight)"
+    ).expect("metric can be created");
 }
 
 /// Initialize all metrics with the global registry
@@ -236,6 +254,18 @@ pub fn init_metrics() -> Result<(), Box<dyn std::error::Error>> {
     REGISTRY
         .register(Box::new(SNAPSHOT_IN_PROGRESS.clone()))
         .map_err(|e| format!("Failed to register SNAPSHOT_IN_PROGRESS: {e}"))?;
+
+    REGISTRY
+        .register(Box::new(SOURCE_RECONNECTS_TOTAL.clone()))
+        .map_err(|e| format!("Failed to register SOURCE_RECONNECTS_TOTAL: {e}"))?;
+
+    REGISTRY
+        .register(Box::new(SOURCE_FEEDBACK_FAILURES_TOTAL.clone()))
+        .map_err(|e| format!("Failed to register SOURCE_FEEDBACK_FAILURES_TOTAL: {e}"))?;
+
+    REGISTRY
+        .register(Box::new(SOURCE_LAG_BYTES.clone()))
+        .map_err(|e| format!("Failed to register SOURCE_LAG_BYTES: {e}"))?;
 
     debug!("All metrics registered successfully");
     Ok(())

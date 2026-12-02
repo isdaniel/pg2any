@@ -204,6 +204,14 @@ All configuration is via environment variables (ideal for containers) or the `Co
 
 The initial snapshot has its own variables, see [Snapshot settings](#snapshot-settings).
 
+### Source connection string
+
+`CDC_SOURCE_CONNECTION_STRING` is read by pg_walstream, which acts on these libpq options:
+
+- `application_name=pg2any-orders` names the replication connection in `pg_stat_replication` and `pg_stat_activity`.
+- `options=-c%20wal_sender_timeout%3D10s` sets a server setting for the replication session. A stream that is idle reports its position only when the server asks, every `wal_sender_timeout / 2` (30 s with the default 60 s). A shorter value makes that sooner, at the price of a disconnect when pg2any stops answering for longer than the value. A slow destination alone does not do that: while the channel to the consumer is full, the producer answers the server every second. A stall of the producer itself does (a slow disk, a long pause), so keep the value well above one second and above the longest such stall.
+- `hostaddr` is where to connect and `host` the name the server certificate is checked against. `sslcert` and `sslkey` are presented to a server that asks for a client certificate; a lone `sslcert=` is a configuration error (not retried), and a pair that exists but cannot be used (an encrypted key, a key that does not match, an unreadable file) fails the connection. An `sslcert` path that does not exist only logs a warning and no client certificate is sent, so check the path. `sslcertmode=disable` or `sslmode=disable` keeps the behaviour of pg_walstream 0.10, which ignored them.
+
 ### Kafka options
 
 Topics are named `<CDC_KAFKA_TOPIC_PREFIX>.<schema>.<table>`; the topics must exist (or be auto-created by the broker).
@@ -388,6 +396,8 @@ make snapshot-test-sqlite      # also -mysql, -sqlserver, -kafka
 make snapshot-test             # all four destinations, then clean up
 make snapshot-test-clean       # remove containers and volumes
 make snapshot-bench-sqlite     # throughput benchmarks; add SNAPSHOT_BENCH_CARGO_FLAGS=--release
+make snapshot-test-clean                            # first, when switching the PostgreSQL major: the old data volume cannot be reused
+SNAPSHOT_PG_VERSION=14 make snapshot-test-sqlite   # PostgreSQL major version of the source (default 15)
 ```
 
 Every destination runs the same scenarios (handoff under concurrent writes, the three policies, existing slot, crash recovery, slot loss and re-sync, missing destination table, empty tables, special values, shutdown mid-copy, memory bounds, write failure mid-copy). The suites pin small settings (4 MiB buffer, 200-row batches), so no regular test runs the final default settings; only the benchmark with `PG2ANY_BENCH_BUFFERS=16` does. CI runs the same suites in [`snapshot_integration_test.yml`](.github/workflows/snapshot_integration_test.yml).
@@ -405,7 +415,12 @@ pg2any_uptime_seconds
 pg2any_source_connection_status
 pg2any_destination_connection_status
 pg2any_snapshot_rows_total / _bytes_total / _tables_done / _in_progress
+pg2any_source_reconnects_total
+pg2any_source_feedback_failures_total
+pg2any_source_lag_bytes
 ```
+
+The last three describe the replication stream and are refreshed every 5 seconds. `pg2any_source_reconnects_total` counts reconnects to PostgreSQL. `pg2any_source_feedback_failures_total` counts position updates PostgreSQL did not receive; a value that keeps growing means the server is not hearing from pg2any and cuts the connection after `wal_sender_timeout`. `pg2any_source_lag_bytes` is the WAL read from PostgreSQL but not yet applied to the destination, the work in flight, as a distance between WAL positions (WAL of unpublished tables in between counts too, and PostgreSQL's `confirmed_flush_lsn` follows the applied position only with the next status update): it is not how far behind pg2any is, because a backlog stays in the slot and does not show here (see below).
 
 The Docker Compose setup includes Prometheus (`:9090`), Node Exporter, PostgreSQL Exporter and MySQL Exporter with predefined alert rules.
 

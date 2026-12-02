@@ -10,7 +10,7 @@ name: pg2any_snapshot_test
 
 services:
   postgres:
-    image: postgres:15-alpine
+    image: postgres:${SNAPSHOT_PG_VERSION:-15}-alpine
     container_name: snapshot_test_postgres
     environment:
       POSTGRES_DB: postgres

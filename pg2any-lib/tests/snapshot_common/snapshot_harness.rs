@@ -178,6 +178,47 @@ impl PgFixture {
         self.query(sql).await;
     }
 
+    /// `server_version_num`, e.g. 150004 for 15.4.
+    pub async fn server_version_num(&self) -> i64 {
+        self.query_i64("SELECT current_setting('server_version_num')::int")
+            .await
+    }
+
+    /// Adds the schema's tables that are not published yet to the scenario's publication (partitions
+    /// are published through their root). From PostgreSQL 15 `FOR TABLES IN SCHEMA` does that by
+    /// itself and this is a no-op; PostgreSQL 14 has no such syntax, so the tables are listed here.
+    pub async fn publish_schema_tables(&self, s: &Scenario) {
+        if self.server_version_num().await >= 150_000 {
+            return;
+        }
+        let missing = self
+            .query(&format!(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = '{schema}' AND c.relkind IN ('r', 'p') AND NOT c.relispartition \
+                 AND c.relname NOT IN (SELECT tablename FROM pg_publication_tables \
+                                       WHERE pubname = '{publication}' AND schemaname = '{schema}')",
+                schema = s.schema,
+                publication = s.publication
+            ))
+            .await;
+        if missing.is_empty() {
+            return;
+        }
+        let tables: Vec<String> = missing
+            .iter()
+            .map(|row| {
+                let name = row[0].as_deref().expect("table name");
+                format!("{}.{}", ident(&s.schema), ident(name))
+            })
+            .collect();
+        self.exec(&format!(
+            "ALTER PUBLICATION {} ADD TABLE {}",
+            ident(&s.publication),
+            tables.join(", ")
+        ))
+        .await;
+    }
+
     pub async fn query_i64(&self, sql: &str) -> i64 {
         let rows = self.query(sql).await;
         let cell = rows.first().and_then(|r| r.first()).cloned().flatten();
@@ -203,10 +244,16 @@ impl PgFixture {
             .await;
         self.exec(&format!("CREATE SCHEMA {}", ident(&schema)))
             .await;
+        // PostgreSQL 14 has no FOR TABLES IN SCHEMA: there the publication starts empty and the
+        // tables join it in `publish_schema_tables`.
+        let scope = if self.server_version_num().await >= 150_000 {
+            format!(" FOR TABLES IN SCHEMA {}", ident(&schema))
+        } else {
+            String::new()
+        };
         self.exec(&format!(
-            "CREATE PUBLICATION {} FOR TABLES IN SCHEMA {} WITH (publish_via_partition_root = true)",
-            ident(&publication),
-            ident(&schema)
+            "CREATE PUBLICATION {}{scope} WITH (publish_via_partition_root = true)",
+            ident(&publication)
         ))
         .await;
         *self.schema.lock().unwrap() = schema.clone();
@@ -545,6 +592,7 @@ impl TableSet {
                 pg.exec(&statement).await;
             }
         }
+        pg.publish_schema_tables(s).await;
     }
 
     /// Rows `1..=rows` in `snap_items`; every 7th `note` is NULL.

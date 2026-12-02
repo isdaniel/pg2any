@@ -123,6 +123,7 @@ check:
 
 test:
 	cd ./pg2any-lib && cargo test
+	cd ./pg2any-lib && cargo test --features metrics --test metrics_zero_lsn_tests --test metrics_stream_health_tests
 
 audit:
 	cargo audit
@@ -545,7 +546,7 @@ snapshot-test-up:
 	$(SNAPSHOT_COMPOSE) up -d --wait
 
 snapshot-test-sqlite: snapshot-test-up
-	cd pg2any-lib && PG2ANY_TEST_PG_URL='$(SNAPSHOT_PG_URL)' cargo test --test snapshot_e2e_sqlite $(SNAPSHOT_TEST_ARGS)
+	cd pg2any-lib && PG2ANY_TEST_PG_URL='$(SNAPSHOT_PG_URL)' cargo test --features metrics --test snapshot_e2e_sqlite $(SNAPSHOT_TEST_ARGS)
 
 snapshot-test-mysql:
 	$(SNAPSHOT_COMPOSE) --profile mysql up -d --wait

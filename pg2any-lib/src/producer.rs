@@ -481,4 +481,16 @@ mod tests {
             "{failure:?}"
         );
     }
+
+    #[test]
+    fn a_permanent_source_error_is_a_failure() {
+        let failure = source_failure(
+            false,
+            ReplicationError::permanent_connection("replication slot is gone"),
+        );
+        assert!(
+            matches!(failure, Some(CdcError::Replication(_))),
+            "{failure:?}"
+        );
+    }
 }

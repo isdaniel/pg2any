@@ -24,7 +24,7 @@ thiserror = "2.0.21"
 lazy_static = "1.5.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-pg_walstream = { version = "0.10.0", default-features = false, features = ["rustls-tls"] }
+pg_walstream = { version = "0.11.0", default-features = false, features = ["rustls-tls"] }
 tiberius = { version = "0.13.0", features = ["tds73", "sql-browser-tokio", "time", "chrono"] }
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "sqlite", "chrono", "uuid"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls"] }

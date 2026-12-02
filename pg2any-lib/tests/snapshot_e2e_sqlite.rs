@@ -272,6 +272,13 @@ sqlite_scenario!(
     sqlite_s15,
     s15_small_transaction_backlog_converges_and_the_tail_is_not_held_back
 );
+sqlite_scenario!(sqlite_s16, s16_relation_reannouncement_mid_stream);
+// S17 reads the Prometheus counters, which exist only with the `metrics` feature.
+#[cfg(feature = "metrics")]
+sqlite_scenario!(
+    sqlite_s17,
+    s17_a_source_reconnect_reaches_the_prometheus_counter
+);
 // S12 needs `Target::break_destination`, which only SQLite implements (it drops the table).
 sqlite_scenario!(
     sqlite_s12,
@@ -545,6 +552,8 @@ mod recovery {
     #[ignore = "requires live services; run via make snapshot-test-*"]
     async fn sqlite_stream_connection_lost_during_recovery_is_replaced_before_the_stream_starts() {
         let s = setup("sqlite_recovery_conn_lost").await;
+        #[cfg(feature = "metrics")]
+        let reconnects_before = pg2any_lib::monitoring::metrics::SOURCE_RECONNECTS_TOTAL.get();
         let confirmed = s.pg.create_slot(&s.scenario.slot).await;
         write_backlog(
             s.scenario.data_dir.path(),
@@ -602,7 +611,127 @@ mod recovery {
             )
             .await;
         assert!(!client.is_finished(), "the client stopped on its own");
+        // The replacement is a reconnect to PostgreSQL: the poller's first report counts it.
+        #[cfg(feature = "metrics")]
+        client
+            .wait_until(
+                "the replaced connection to be counted",
+                Duration::from_secs(30),
+                || async move {
+                    let now = pg2any_lib::monitoring::metrics::SOURCE_RECONNECTS_TOTAL.get();
+                    (now < reconnects_before + 1.0)
+                        .then(|| format!("pg2any_source_reconnects_total is {now}"))
+                },
+            )
+            .await;
         client.stop().await.expect("clean shutdown");
+    }
+
+    /// `stop()` drains what was read, and the metrics keep reporting until it is done: the lag the
+    /// poller last saw while the destination was blocked is not what the process ends with.
+    #[cfg(feature = "metrics")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires live services; run via make snapshot-test-*"]
+    async fn sqlite_stop_exports_the_lag_after_the_drain() {
+        use pg2any_lib::monitoring::metrics::SOURCE_LAG_BYTES;
+        let s = setup("sqlite_stop_final_health").await;
+        s.pg.create_slot(&s.scenario.slot).await;
+        let mut client = start_client(s.cfg.clone(), &s.lsn_file).await;
+        // One transaction: when the destination blocks on it, all 50 rows are read and `stop()`
+        // has to drain them (separate transactions could still be in the slot at the cancel).
+        s.pg.exec(&format!(
+            "INSERT INTO {}.snap_items (id, name) SELECT g, 'v' FROM generate_series(1, 50) AS g",
+            s.scenario.schema
+        ))
+        .await;
+        client
+            .wait_until(
+                "the destination to block on the first batch",
+                Duration::from_secs(60),
+                || {
+                    let entered = s.gate.entered.load(Ordering::SeqCst);
+                    async move { (entered == 0).then(|| "no batch yet".to_string()) }
+                },
+            )
+            .await;
+        client
+            .wait_until(
+                "the poller to report the unapplied lag",
+                Duration::from_secs(30),
+                || async {
+                    (SOURCE_LAG_BYTES.get() <= 0.0).then(|| "the lag gauge is 0".to_string())
+                },
+            )
+            .await;
+
+        // The gate opens while `stop()` waits for the blocked batch.
+        let gate = s.gate.clone();
+        let (stopped, ()) = tokio::join!(client.stop(), async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            gate.release();
+        });
+        stopped.expect("clean shutdown");
+        for id in 1..=50 {
+            assert!(
+                s.target.row("snap_items", id).await.is_some(),
+                "row {id} was not applied by the drain"
+            );
+        }
+        assert_eq!(
+            SOURCE_LAG_BYTES.get(),
+            0.0,
+            "the lag gauge still shows what the poller saw before the drain"
+        );
+    }
+
+    /// A client that is cancelled and dropped without `stop()` must not leave its stream-health
+    /// poller behind: the task would keep overwriting the process-global lag gauge.
+    #[cfg(feature = "metrics")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires live services; run via make snapshot-test-*"]
+    async fn sqlite_a_dropped_client_leaves_no_stream_health_poller_behind() {
+        use pg2any_lib::monitoring::metrics::SOURCE_LAG_BYTES;
+        let s = setup("sqlite_drop_poller").await;
+        s.pg.create_slot(&s.scenario.slot).await;
+        let plain = client_config(&s.pg, &s.scenario, &s.target)
+            .initial_snapshot(false)
+            .build()
+            .expect("valid config");
+        let lsn_file = s.lsn_file.to_str().expect("UTF-8 path").to_string();
+        let (mut client, start_lsn) = pg2any_lib::CdcClient::new(plain, Some(&lsn_file))
+            .await
+            .expect("client");
+        let token = client.cancellation_token();
+        let runner = tokio::spawn(async move {
+            let run = client.start_replication_from_lsn(start_lsn).await;
+            drop(client);
+            run
+        });
+        let started = Instant::now();
+        while walsenders(&s.pg, &s.scenario.slot).await != 1 {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the stream never started"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        // The poller reports at once and then every 5 s.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        token.cancel();
+        runner
+            .await
+            .expect("client task")
+            .expect("the run ends cleanly on cancellation");
+        // Whatever the poller exports on its way out is done by now; a sentinel then survives two
+        // poll periods only when no poller is left.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        SOURCE_LAG_BYTES.set(1_234_567.0);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert_eq!(
+            SOURCE_LAG_BYTES.get(),
+            1_234_567.0,
+            "a stream-health poller outlived its dropped client"
+        );
     }
 
     /// A first start has no slot, so no transaction can be re-sent: a destination that already

@@ -23,7 +23,7 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Set up Docker Compose
       run: |
@@ -185,7 +185,7 @@ jobs:
 
     - name: Upload CDC application logs
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: cdc-pgbench-sqlite-logs-${{ matrix.os }}-${{ matrix.compression }}
         path: cdc_application_log.txt
@@ -193,7 +193,7 @@ jobs:
 
     - name: Upload pgbench results
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: pgbench-sqlite-results-${{ matrix.os }}-${{ matrix.compression }}
         path: tests/chaos/scripts/pgbench_chaos_sqlite_results_*.log

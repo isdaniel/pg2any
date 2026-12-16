@@ -23,7 +23,7 @@ jobs:
     
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
     
     - name: Set up Docker Compose
       run: |
@@ -141,7 +141,7 @@ jobs:
     
     - name: Upload CDC application logs
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: cdc-application-logs-${{ matrix.os }}-${{ matrix.compression }}
         path: cdc_application_log.txt

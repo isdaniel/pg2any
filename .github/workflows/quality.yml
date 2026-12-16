@@ -14,7 +14,7 @@ jobs:
     name: Check Formatting
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: rustfmt
@@ -25,7 +25,7 @@ jobs:
   #   name: Clippy
   #   runs-on: ubuntu-latest
   #   steps:
-  #   - uses: actions/checkout@v4
+  #   - uses: actions/checkout@v7
     
   #   - uses: dtolnay/rust-toolchain@stable
   #     with:
@@ -37,7 +37,7 @@ jobs:
         sudo apt-get install -y libpq-dev pkg-config libssl-dev cmake libcurl4-openssl-dev
 
     - name: Cache dependencies
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -51,7 +51,7 @@ jobs:
     name: Check Unused Dependencies
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@nightly
 
     - name: Install dependencies
@@ -69,5 +69,5 @@ jobs:
     name: Check for Typos
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: crate-ci/typos@master

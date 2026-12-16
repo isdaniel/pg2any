@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      # The tool is chosen by the pinned ref (`@<sha> # cargo-deny`); a version bump would drop it.
+      - dependency-name: taiki-e/install-action
+
+  # lockfile-only: refresh Cargo.lock within the current requirements. Raising a requirement in
+  # [workspace.dependencies] (and any major bump) stays a manual, reviewed change.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    versioning-strategy: lockfile-only
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: chore
+    groups:
+      cargo:
+        patterns: ["*"]

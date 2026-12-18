@@ -496,3 +496,8 @@ Apache-2.0
 - [PostgreSQL Logical Replication Protocol](https://www.postgresql.org/docs/current/protocol-logical-replication.html)
 - [PostgreSQL WAL Internals](https://www.postgresql.org/docs/current/wal-internals.html)
 - [pg_walstream](https://github.com/isdaniel/pg-walstream) - Underlying replication library
+
+## References
+
+- [Blog post](https://isdaniel.github.io/pg2any-rust-introduce/)
+- [Blog homepage](https://isdaniel.github.io/)

@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://isdaniel.github.io/pg2any-rust-introduce/"
 documentation = "https://docs.rs/pg2any_lib"
 readme = "../README.md"
 description = "PostgreSQL to Any database library with Change Data Capture (CDC) and logical replication support"
